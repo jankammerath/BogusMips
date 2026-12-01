@@ -60,10 +60,25 @@ impl ClientCertInfo {
     }
 }
 
+/// One row of the certificate settings window.
+#[derive(Debug, Clone)]
+pub struct IdentityView {
+    /// The configured host patterns, joined for display.
+    pub hosts: String,
+    pub cert_path: String,
+    pub key_path: String,
+    pub info: ClientCertInfo,
+}
+
 /// A certificate chain and private key the proxy presents to origin servers.
 #[derive(Debug)]
 pub struct ClientIdentity {
     certified: Arc<CertifiedKey>,
+    /// Leaf first, then any intermediates — kept for writing the identity back
+    /// out as PEM.
+    chain: Vec<CertificateDer<'static>>,
+    /// The key actually used for signing (EC keys may have been completed).
+    key: PrivateKeyDer<'static>,
     info: ClientCertInfo,
     /// The leaf's issuer, used as a `certificate_authorities` hint so Android's
     /// `KeyManager` picks the alias of a matching certificate in the app.
@@ -106,9 +121,13 @@ impl ClientIdentity {
 
     /// Builds an identity from a DER chain (leaf first) and a DER key, checking
     /// that they are a usable pair for the `ring` provider.
+    ///
+    /// Some keystores (Java's `keytool`) store EC keys without the public key in
+    /// the inner `ECPrivateKey`, which `ring` rejects; for those the key is
+    /// completed from the leaf certificate's `subjectPublicKeyInfo`.
     pub fn new(
         chain: Vec<CertificateDer<'static>>,
-        key: PrivateKeyDer<'static>,
+        mut key: PrivateKeyDer<'static>,
     ) -> Result<Self, String> {
         let info = ClientCertInfo::from_chain(&chain)
             .ok_or_else(|| "unreadable client certificate".to_owned())?;
@@ -116,10 +135,25 @@ impl ClientIdentity {
             .first()
             .and_then(|leaf| x509::issuer_name(leaf.as_ref()))
             .map(DistinguishedName::in_sequence);
-        let certified = CertifiedKey::from_der(chain, key, &default_provider())
-            .map_err(|e| format!("certificate and key do not match: {e}"))?;
+        let certified =
+            match CertifiedKey::from_der(chain.clone(), key.clone_key(), &default_provider()) {
+                Ok(certified) => certified,
+                Err(first_error) => {
+                    let leaf = chain
+                        .first()
+                        .ok_or_else(|| "a client identity needs a certificate".to_owned())?;
+                    let completed = complete_ec_key(leaf.as_ref(), &key).ok_or_else(|| {
+                        format!("certificate and key do not match: {first_error}")
+                    })?;
+                    key = completed;
+                    CertifiedKey::from_der(chain.clone(), key.clone_key(), &default_provider())
+                        .map_err(|e| format!("certificate and key do not match: {e}"))?
+                }
+            };
         Ok(Self {
             certified: Arc::new(certified),
+            chain,
+            key,
             info,
             hint,
         })
@@ -134,6 +168,139 @@ impl ClientIdentity {
     /// hints sent to the app.
     pub fn hint(&self) -> Option<&DistinguishedName> {
         self.hint.as_ref()
+    }
+
+    /// The certificate chain and key as PEM, to store the identity on disk.
+    pub fn pem(&self) -> (String, String) {
+        let mut certificates = String::new();
+        for certificate in &self.chain {
+            certificates.push_str(&pem_block("CERTIFICATE", certificate.as_ref()));
+        }
+        (
+            certificates,
+            pem_block(key_label(&self.key), self.key.secret_der()),
+        )
+    }
+}
+
+/// PEM label of a private key encoding.
+fn key_label(key: &PrivateKeyDer<'_>) -> &'static str {
+    match key {
+        PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
+        PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
+        PrivateKeyDer::Pkcs8(_) => "PRIVATE KEY",
+        _ => "PRIVATE KEY",
+    }
+}
+
+/// A PEM block with 64-character base64 lines.
+fn pem_block(label: &str, der: &[u8]) -> String {
+    let mut out = String::with_capacity(der.len() * 2);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for line in base64(der).as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+/// Standard base64 with padding.
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 0x3f] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 0x3f] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 0x3f] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Directory that holds the PEM files of imported identities:
+/// `~/.config/bogusmips/identities`.
+pub fn store_dir() -> PathBuf {
+    IdentityStore::config_path()
+        .parent()
+        .map(|dir| dir.join("identities"))
+        .unwrap_or_else(|| std::env::temp_dir().join("bogusmips-identities"))
+}
+
+/// Writes a certificate chain and key as PEM files into [`store_dir`] and
+/// returns their paths. Existing files with the same name are replaced.
+pub fn write_identity(
+    name: &str,
+    chain: &[CertificateDer<'static>],
+    key: &PrivateKeyDer<'static>,
+) -> Result<(PathBuf, PathBuf), String> {
+    write_identity_in(&store_dir(), name, chain, key)
+}
+
+/// [`write_identity`] into an explicit directory.
+pub fn write_identity_in(
+    directory: &Path,
+    name: &str,
+    chain: &[CertificateDer<'static>],
+    key: &PrivateKeyDer<'static>,
+) -> Result<(PathBuf, PathBuf), String> {
+    std::fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+    let stem = file_stem(name);
+    let cert_path = directory.join(format!("{stem}.pem"));
+    let key_path = directory.join(format!("{stem}.key"));
+
+    let mut certificates = String::new();
+    for certificate in chain {
+        certificates.push_str(&pem_block("CERTIFICATE", certificate.as_ref()));
+    }
+    std::fs::write(&cert_path, certificates)
+        .map_err(|e| format!("{}: {e}", cert_path.display()))?;
+    std::fs::write(&key_path, pem_block(key_label(key), key.secret_der()))
+        .map_err(|e| format!("{}: {e}", key_path.display()))?;
+    // The key is only as safe as the file it is in.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok((cert_path, key_path))
+}
+
+/// Makes a name from inside a package safe as a file name.
+fn file_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        "client".to_owned()
+    } else {
+        trimmed.chars().take(80).collect::<String>().to_lowercase()
     }
 }
 
@@ -153,13 +320,80 @@ impl ResolvesClientCert for ClientIdentity {
     }
 }
 
+/// Re-encodes an EC `PrivateKeyInfo` with the public key from `leaf` added.
+///
+/// Java's `keytool` writes the inner RFC 5915 `ECPrivateKey` without its
+/// optional `[1] publicKey`, which `ring` refuses; the point is available in the
+/// certificate's `subjectPublicKeyInfo`.
+fn complete_ec_key(leaf: &[u8], key: &PrivateKeyDer<'_>) -> Option<PrivateKeyDer<'static>> {
+    const ID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    let pkcs8 = match key {
+        PrivateKeyDer::Pkcs8(der) => der.secret_pkcs8_der(),
+        _ => return None,
+    };
+    // PKCS#8: SEQUENCE { version, algorithm, privateKey }
+    let outer = x509::read_tlv(pkcs8, 0)?;
+    let version = x509::read_tlv(pkcs8, outer.content.start)?;
+    let algorithm = x509::read_tlv(pkcs8, version.next)?;
+    let private_key = x509::read_tlv(pkcs8, algorithm.next)?;
+    if private_key.tag != 0x04 {
+        return None;
+    }
+    let curve = {
+        let oid = x509::read_tlv(pkcs8, algorithm.content.start)?;
+        if pkcs8.get(oid.content.clone())? != ID_EC_PUBLIC_KEY {
+            return None; // not an EC key
+        }
+        let params = x509::read_tlv(pkcs8, oid.next)?;
+        if params.tag != 0x06 {
+            return None; // explicit curve parameters are not supported
+        }
+        pkcs8.get(params.content.clone())?.to_vec()
+    };
+    // Only complete keys that are missing the public key, and only when the
+    // certificate belongs to the same curve.
+    let inner = pkcs8.get(private_key.content.clone())?;
+    let (cert_oid, public_key) = x509::subject_public_key(leaf)?;
+    if cert_oid != curve.as_slice() {
+        return None;
+    }
+    let inner_sequence = x509::read_tlv(inner, 0)?;
+    if inner_sequence.tag != 0x30 {
+        return None;
+    }
+    let inner_version = x509::read_tlv(inner, inner_sequence.content.start)?;
+    let scalar = x509::read_tlv(inner, inner_version.next)?;
+    if scalar.tag != 0x04 {
+        return None;
+    }
+    if x509::read_tlv(inner, scalar.next).map(|tlv| tlv.tag) == Some(0xa1) {
+        return None; // the public key is already there
+    }
+
+    let rebuilt_inner = x509::der_sequence(&[
+        x509::der_integer(1),
+        x509::der_tlv(0x04, inner.get(scalar.content.clone())?),
+        x509::der_tlv(0xa0, &x509::der_oid(&curve)),
+        x509::der_tlv(0xa1, &x509::der_bit_string(public_key)),
+    ]);
+    let rebuilt = x509::der_sequence(&[
+        x509::der_integer(0),
+        x509::der_sequence(&[x509::der_oid(&ID_EC_PUBLIC_KEY), x509::der_oid(&curve)]),
+        x509::der_tlv(0x04, &rebuilt_inner),
+    ]);
+    Some(PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(rebuilt),
+    ))
+}
+
 /// A host pattern and the identity configured for it.
 #[derive(Debug, Clone)]
 struct IdentityEntry {
     patterns: Vec<String>,
     identity: Arc<ClientIdentity>,
-    /// Certificate file the identity was loaded from, for messages.
-    source: String,
+    /// PEM files the identity was loaded from.
+    cert_path: PathBuf,
+    key_path: PathBuf,
 }
 
 impl IdentityEntry {
@@ -236,16 +470,29 @@ impl IdentityStore {
         hints
     }
 
-    /// `(host patterns, certificate file, certificate)` for the UI and logs.
+    /// `(host patterns, certificate file, certificate)` for the logs.
     pub fn describe(&self) -> Vec<(String, String, ClientCertInfo)> {
         self.entries
             .iter()
             .map(|entry| {
                 (
                     entry.patterns.join(", "),
-                    entry.source.clone(),
+                    entry.cert_path.display().to_string(),
                     entry.identity.info().clone(),
                 )
+            })
+            .collect()
+    }
+
+    /// Everything the certificate settings window lists.
+    pub fn views(&self) -> Vec<IdentityView> {
+        self.entries
+            .iter()
+            .map(|entry| IdentityView {
+                hosts: entry.patterns.join(", "),
+                cert_path: entry.cert_path.display().to_string(),
+                key_path: entry.key_path.display().to_string(),
+                info: entry.identity.info().clone(),
             })
             .collect()
     }
@@ -255,7 +502,8 @@ impl IdentityStore {
         &mut self,
         patterns: Vec<String>,
         identity: ClientIdentity,
-        source: impl Into<String>,
+        cert_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
     ) {
         self.entries.push(IdentityEntry {
             patterns: patterns
@@ -264,8 +512,74 @@ impl IdentityStore {
                 .filter(|pattern| !pattern.is_empty())
                 .collect(),
             identity: Arc::new(identity),
-            source: source.into(),
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
         });
+    }
+
+    /// Removes the entry at `index` and returns the files it used.
+    pub fn remove(&mut self, index: usize) -> Option<(PathBuf, PathBuf)> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        let entry = self.entries.remove(index);
+        Some((entry.cert_path, entry.key_path))
+    }
+
+    /// Removes every entry configured for one of `hosts` and returns the files
+    /// they used, so a new import replaces a previous identity for the host.
+    pub fn remove_hosts(&mut self, hosts: &[String]) -> Vec<(PathBuf, PathBuf)> {
+        let hosts: Vec<String> = hosts
+            .iter()
+            .map(|host| host.trim().to_ascii_lowercase())
+            .collect();
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < self.entries.len() {
+            if self.entries[index]
+                .patterns
+                .iter()
+                .any(|pattern| hosts.contains(pattern))
+            {
+                let entry = self.entries.remove(index);
+                removed.push((entry.cert_path, entry.key_path));
+            } else {
+                index += 1;
+            }
+        }
+        removed
+    }
+
+    /// Writes the configuration to [`Self::config_path`].
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&Self::config_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, self.to_json().to_json_string())
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj([(
+            "identities",
+            JsonValue::arr(self.entries.iter().map(|entry| {
+                JsonValue::obj([
+                    (
+                        "hosts",
+                        JsonValue::arr(entry.patterns.iter().map(JsonValue::str)),
+                    ),
+                    (
+                        "cert",
+                        JsonValue::str(entry.cert_path.display().to_string()),
+                    ),
+                    ("key", JsonValue::str(entry.key_path.display().to_string())),
+                ])
+            })),
+        )])
     }
 
     /// The configuration file, overridable with `BOGUSMIPS_IDENTITIES`.
@@ -346,7 +660,7 @@ impl IdentityStore {
                 continue;
             };
             match ClientIdentity::from_files(cert, key) {
-                Ok(identity) => store.add(hosts, identity, cert),
+                Ok(identity) => store.add(hosts, identity, cert, key),
                 Err(e) => problems.push(e),
             }
         }
@@ -372,6 +686,158 @@ mod tests {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.self_signed(&key).unwrap();
         (cert.pem(), key.serialize_pem())
+    }
+
+    /// Signs with the identity's key and verifies the signature against its
+    /// certificate — the check a TLS peer performs on `CertificateVerify`.
+    fn assert_signs_for_its_certificate(identity: &ClientIdentity) {
+        use rustls::sign::SigningKey;
+        let schemes = [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ECDSA_NISTP521_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+        ];
+        let signer = identity
+            .certified
+            .key
+            .choose_scheme(&schemes)
+            .expect("a usable signature scheme");
+        let scheme = signer.scheme();
+        let message = b"mTLS CertificateVerify stand-in";
+        let signature = signer.sign(message).expect("signature");
+
+        let leaf = identity.certified.cert.first().expect("leaf");
+        let (_, public_key) = x509::subject_public_key(leaf.as_ref()).expect("public key");
+        let algorithm: &dyn ring::signature::VerificationAlgorithm = match scheme {
+            SignatureScheme::ECDSA_NISTP256_SHA256 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            SignatureScheme::ECDSA_NISTP384_SHA384 => &ring::signature::ECDSA_P384_SHA384_ASN1,
+            SignatureScheme::RSA_PSS_SHA256 => &ring::signature::RSA_PSS_2048_8192_SHA256,
+            other => panic!("unexpected scheme {other:?}"),
+        };
+        ring::signature::UnparsedPublicKey::new(algorithm, public_key)
+            .verify(message, &signature)
+            .expect("the key signs for its certificate");
+    }
+
+    #[test]
+    fn completes_keys_java_stores_without_a_public_key() {
+        use crate::formats::keystore::{KeystoreKind, read};
+        // Both Java-generated fixtures omit the public key from the inner
+        // `ECPrivateKey`, which ring rejects until it is completed.
+        for (kind, data) in [
+            (
+                KeystoreKind::Pkcs12,
+                include_bytes!("../../media/test/p12-modern.p12").as_slice(),
+            ),
+            (
+                KeystoreKind::Bks,
+                include_bytes!("../../media/test/client.bks").as_slice(),
+            ),
+        ] {
+            let entries = read(kind, data, "bogusmips").unwrap();
+            let entry = &entries[0];
+            let key = PrivateKeyDer::try_from(entry.key.clone()).unwrap();
+            assert!(complete_ec_key(&entry.chain[0], &key).is_some());
+            let chain = vec![CertificateDer::from(entry.chain[0].clone())];
+            let identity = ClientIdentity::new(chain, key).expect("identity");
+            assert_signs_for_its_certificate(&identity);
+        }
+    }
+
+    #[test]
+    fn completes_nothing_for_keys_that_already_have_a_public_key() {
+        // `openssl` writes the public key into the EC structure.
+        use crate::formats::keystore::{KeystoreKind, read};
+        let entries = read(
+            KeystoreKind::Pkcs12,
+            include_bytes!("../../media/test/p12-legacy.p12"),
+            "bogusmips",
+        )
+        .unwrap();
+        let entry = &entries[0];
+        let key = PrivateKeyDer::try_from(entry.key.clone()).unwrap();
+        assert!(complete_ec_key(&entry.chain[0], &key).is_none());
+        let chain = vec![CertificateDer::from(entry.chain[0].clone())];
+        let identity = ClientIdentity::new(chain, key).expect("identity");
+        assert_signs_for_its_certificate(&identity);
+    }
+    #[test]
+    fn pem_round_trips_through_a_reloaded_identity() {
+        let (cert, key) = sample_pem();
+        let identity = ClientIdentity::from_pem(&cert, &key).unwrap();
+        let (cert_pem, key_pem) = identity.pem();
+        assert!(cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"));
+        let reloaded = ClientIdentity::from_pem(&cert_pem, &key_pem).expect("reloaded identity");
+        assert_eq!(reloaded.info().subject, identity.info().subject);
+        assert_eq!(reloaded.info().fingerprint, identity.info().fingerprint);
+    }
+
+    #[test]
+    fn stores_and_removes_identities_in_the_config() {
+        let (cert, key) = sample_pem();
+        let identity = ClientIdentity::from_pem(&cert, &key).unwrap();
+        let dir = std::env::temp_dir().join(format!("bogusmips-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("identities.json");
+        let cert_path = dir.join("client.pem");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, &cert).unwrap();
+        std::fs::write(&key_path, &key).unwrap();
+
+        let mut store = IdentityStore::empty();
+        store.add(
+            vec!["ekap-app.vrs.de".to_owned(), "*.vrs.de".to_owned()],
+            identity,
+            &cert_path,
+            &key_path,
+        );
+        assert_eq!(store.views().len(), 1);
+        assert_eq!(store.views()[0].hosts, "ekap-app.vrs.de, *.vrs.de");
+        store.save_to(&config).unwrap();
+
+        let (reloaded, problems) = IdentityStore::load_from(&config);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.views().len(), 1);
+        assert!(reloaded.for_host("ekap-app.vrs.de").is_some());
+        assert_eq!(
+            reloaded.views()[0].cert_path,
+            cert_path.display().to_string()
+        );
+
+        let mut reloaded = reloaded;
+        let files = reloaded.remove(0).expect("removed");
+        assert_eq!(files, (cert_path.clone(), key_path.clone()));
+        assert!(reloaded.is_empty());
+        reloaded.save_to(&config).unwrap();
+        assert_eq!(IdentityStore::load_from(&config).0.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_imported_identities_as_pem_files() {
+        let (cert, key) = sample_pem();
+        let identity = ClientIdentity::from_pem(&cert, &key).unwrap();
+        let dir = std::env::temp_dir().join(format!("bogusmips-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut key.as_bytes())
+            .unwrap()
+            .expect("key");
+        let (cert_path, key_path) =
+            write_identity_in(&dir, "assets/Client-Cert.p12", &chain, &key).unwrap();
+        assert_eq!(cert_path.file_name().unwrap(), "assets-client-cert.p12.pem");
+        assert!(key_path.exists());
+
+        let reloaded = ClientIdentity::from_files(&cert_path, &key_path).expect("identity");
+        assert_eq!(reloaded.info().subject, identity.info().subject);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

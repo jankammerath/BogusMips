@@ -67,7 +67,11 @@ What *is* decrypted: apps using the Android **system trust store** — `HttpURLC
 
 Some origins expect the app to present a client certificate. The proxy terminates the app's TLS, so it has to present that identity on its own upstream connection; without one the origin answers `received fatal alert: CertificateRequired` (TLS alert 116) and the flow shows as `ERR`.
 
-Add identities to `~/.config/bogusmips/identities.json` (overridable with the `BOGUSMIPS_IDENTITIES` environment variable), as PEM files: the certificate chain with the leaf **first** and any intermediates after it, plus the PEM private key (`PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY`):
+Apps usually ship that identity inside the package. Right-click a `.p12`, `.pfx` or `.bks` file in the **Explorer**, choose **Use as client certificate…**, enter the keystore password, pick the certificate and type the host it is for. BogusMips verifies the pair, writes the chain and key as PEM files under `~/.config/bogusmips/identities/` (the key is `0600`) and records the host in `~/.config/bogusmips/identities.json`. Both PKCS#12 (PBES2/AES and the legacy 3DES/RC2 parameters) and BouncyCastle BKS (`KeyStore.getInstance("BKS")`, versions 1 and 2) are read directly; EC keys that Java stores without their public key are completed from the certificate.
+
+**View → Settings…** (⌘,) lists every configured certificate with its hosts, subject, issuer, validity and file paths, and removes the ones you no longer need.
+
+The same file can be maintained by hand (the `BOGUSMIPS_IDENTITIES` environment variable points elsewhere):
 
 ```json
 {
@@ -83,10 +87,10 @@ Add identities to `~/.config/bogusmips/identities.json` (overridable with the `B
 
 `hosts` accepts exact host names, `*.example.com` suffix patterns, and `*`. Identities are only used for matching origins; every other host is still contacted without client authentication. Loading problems (missing file, key that does not match the certificate) are reported in the Network view log when a capture starts.
 
-To get the identity out of the app:
+If the identity lives on the device instead:
 
-- Bundle in the package: check `assets/` for `*.p12`/`*.pfx`/`*.bks`/`*.jks` or a PEM pair; convert with `openssl pkcs12 -in id.p12 -clcerts -nokeys -out id.pem` and `openssl pkcs12 -in id.p12 -nocerts -nodes -out id.key`.
 - Device keychain / `AndroidKeyStore`: hook `java.security.KeyStore` (`aliases`, `getKey`) and `javax.net.ssl.X509ExtendedKeyManager` (`chooseClientAlias`, `getCertificateChain`, `getPrivateKey`) with a Frida script, and export the key when `PrivateKey.getEncoded()` returns bytes. Android Keystore keys that are hardware-backed cannot be exported; those need the key to be re-imported as a software key or a signing bridge.
+- Convert what you extracted to PEM by hand: `openssl pkcs12 -in id.p12 -clcerts -nokeys -out id.pem` and `openssl pkcs12 -in id.p12 -nocerts -nodes -out id.key`, then add the entry above.
 
 The proxy asks the app for its client certificate as well (optional, so hosts without mTLS are unaffected) and shows what the app presented in the request information panel (**TLS** section). The issuers of the configured identities are sent as `certificate_authorities` hints, which is what makes Android's `KeyManager` pick the matching alias instead of answering with an empty certificate list.
 
@@ -173,6 +177,7 @@ src/
 │   ├── arsc.rs          # resources.arsc parser, values XML generation
 │   ├── resvalue.rs      # typed value formatting, resource name resolution
 │   ├── detect.rs        # file type detection
+│   ├── keystore.rs      # PKCS#12 and BouncyCastle BKS client identities
 │   └── dex/
 │       ├── mod.rs       # DEX parser
 │       ├── opcodes.rs   # Dalvik opcode table
@@ -191,6 +196,7 @@ src/
     ├── search_view.rs   # sidebar search view
     ├── network_view.rs  # sidebar network view (request list, AVD controls)
     ├── net_detail.rs    # editor view for a captured request/response
+    ├── certificates.rs  # "use as client certificate" dialog and certificate settings
     ├── icons.rs         # vector icons (codicon style)
     ├── native_menu.rs   # native application menu (macOS menu bar, Windows menu bar)
     └── highlight.rs     # smali / XML syntax highlighting

@@ -1,4 +1,5 @@
 pub mod agent_panel;
+pub mod certificates;
 pub mod content_view;
 pub mod highlight;
 pub mod icon;
@@ -26,4 +27,6 @@ pub enum MenuAction {
     ShowNetwork,
     ShowAgent,
     ToggleInfo,
+    /// Open the settings window (client certificates).
+    Settings,
 }

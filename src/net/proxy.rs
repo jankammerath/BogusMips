@@ -1290,7 +1290,12 @@ mod tests {
         let (origin_port, seen) = start_mtls_origin(ca.clone(), true);
         let capture = Arc::new(Capture::new());
         let mut identities = IdentityStore::empty();
-        identities.add(vec!["localhost".to_owned()], client_identity(), "test");
+        identities.add(
+            vec!["localhost".to_owned()],
+            client_identity(),
+            "test.pem",
+            "test.key",
+        );
         let connector = Arc::new(NetConnector::with_roots(
             trusted_roots(&ca),
             Arc::new(identities),
@@ -1326,7 +1331,8 @@ mod tests {
         identities.add(
             vec!["ekap-app.vrs.de".to_owned()],
             client_identity(),
-            "test",
+            "test.pem",
+            "test.key",
         );
         let connector = Arc::new(NetConnector::with_roots(
             trusted_roots(&ca),
@@ -1347,7 +1353,8 @@ mod tests {
         identities.add(
             vec!["ekap-app.vrs.de".to_owned()],
             client_identity(),
-            "test",
+            "test.pem",
+            "test.key",
         );
         let hints = identities.hint_subjects();
         assert_eq!(hints.len(), 1);

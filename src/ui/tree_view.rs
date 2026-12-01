@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use eframe::egui::{self, Color32, Key, ScrollArea, Sense, Shape, Stroke, pos2, vec2};
 
 use crate::export::{self, ExportKind};
+use crate::formats::keystore::KeystoreKind;
 use crate::package::{NodeId, NodeKind, Package};
 
 /// Row metrics and colors modelled on the VS Code explorer.
@@ -232,6 +233,8 @@ pub struct TreeResponse {
     pub selected: Option<NodeId>,
     /// Export chosen from a row's context menu.
     pub export: Option<(NodeId, ExportKind)>,
+    /// `Use as client certificate…` chosen for a `.p12`/`.pfx`/`.bks` file.
+    pub use_as_certificate: Option<NodeId>,
 }
 
 /// The filter input, styled like VS Code's inputs. Right-to-left, so the
@@ -313,6 +316,7 @@ pub fn show(
 ) -> TreeResponse {
     let mut new_selection = None;
     let mut export_request = None;
+    let mut certificate_request = None;
 
     super::theme::view_title(ui, "Explorer");
     filter_box(ui, state);
@@ -401,12 +405,26 @@ pub fn show(
                     }
                     row.context_menu(|ui| {
                         let options = export::options(pkg, id);
-                        if options.is_empty() {
+                        let keystore = match &pkg.nodes[id].kind {
+                            NodeKind::File(file) => {
+                                KeystoreKind::for_path(pkg.files[*file].name())
+                            }
+                            _ => None,
+                        };
+                        if options.is_empty() && keystore.is_none() {
                             ui.add_enabled(false, egui::Button::new("Nothing to export"));
                         }
                         for option in options {
                             if ui.button(option.label).clicked() {
                                 export_request = Some((id, option.kind));
+                                ui.close();
+                            }
+                        }
+                        if let Some(kind) = keystore {
+                            ui.separator();
+                            let label = format!("Use as client certificate ({})…", kind.label());
+                            if ui.button(label).clicked() {
+                                certificate_request = Some(id);
                                 ui.close();
                             }
                         }
@@ -421,6 +439,7 @@ pub fn show(
     TreeResponse {
         selected: new_selection.filter(|&n| Some(n) != selected),
         export: export_request,
+        use_as_certificate: certificate_request,
     }
 }
 

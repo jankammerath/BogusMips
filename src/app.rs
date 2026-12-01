@@ -6,12 +6,15 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText};
 
 use crate::agent::{AgentContext, AgentController};
 use crate::export::{self, ExportKind};
+use crate::formats::keystore::KeystoreKind;
 use crate::inspect::{Content, Inspection, format_size, group_digits, inspect};
-use crate::package::{NodeId, Package, PackageKind};
+use crate::net::identity::{ClientIdentity, IdentityStore};
+use crate::package::{NodeId, NodeKind, Package, PackageKind};
 use crate::net::controller::{NetworkController, StartConfig};
 use crate::net::emulator::Avd;
 use crate::search::SearchController;
 use crate::ui::agent_panel::{self, AgentPanelAction, AgentPanelState, ContextSummary};
+use crate::ui::certificates::{self, CertificateAction, CertificatesState};
 use crate::ui::content_view::{self, Goto, ViewMode};
 use crate::ui::icons::{self, Icon};
 use crate::ui::info_panel::{self, RightTab};
@@ -46,6 +49,17 @@ enum SideView {
 
 /// Asks where to save an export, given the suggested file name.
 type SaveDialog = Box<dyn Fn(&str) -> Option<PathBuf>>;
+
+/// Deletes the PEM files BogusMips wrote for an identity; files the user keeps
+/// elsewhere are left alone.
+fn remove_identity_files(cert: &Path, key: &Path) {
+    let directory = crate::net::identity::store_dir();
+    for path in [cert, key] {
+        if path.starts_with(&directory) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 fn native_save_dialog(file_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
@@ -125,6 +139,10 @@ pub struct BogusMipsApp {
     agent_view: AgentPanelState,
     frida_config: crate::net::bypass::FridaConfig,
     persist_frida: bool,
+    /// Client identities for mutual TLS, loaded from `identities.json`.
+    identities: IdentityStore,
+    /// Import dialog and certificate settings window.
+    certificates: CertificatesState,
     show_sidebar: bool,
     sidebar_view: SideView,
     /// Where the activity bar icons were drawn (for tests).
@@ -195,6 +213,10 @@ impl BogusMipsApp {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new(agent_panel::PROMPT_INPUT_ID)));
             }
             MenuAction::ToggleInfo => self.show_info = !self.show_info,
+            MenuAction::Settings => {
+                self.certificates.open = true;
+                self.certificates.error = None;
+            }
         }
     }
 
@@ -216,6 +238,8 @@ impl BogusMipsApp {
             agent_view: AgentPanelState::default(),
             frida_config: crate::net::bypass::FridaConfig::default(),
             persist_frida: false,
+            identities: IdentityStore::load().0,
+            certificates: CertificatesState::default(),
             show_sidebar: true,
             sidebar_view: SideView::Explorer,
             activity_icons: Vec::new(),
@@ -298,6 +322,65 @@ impl BogusMipsApp {
         if let Some(request) = self.primary_export() {
             self.pending_export = Some(request);
         }
+    }
+
+    /// Imports or removes a client certificate, keeping `identities.json` and
+    /// the PEM files in the store directory in sync.
+    fn apply_certificate_action(&mut self, action: CertificateAction) {
+        let result = match action {
+            CertificateAction::Import { entry, host, file } => self.import_identity(&entry, &host, &file),
+            CertificateAction::Remove(index) => {
+                if let Some((cert, key)) = self.identities.remove(index) {
+                    remove_identity_files(&cert, &key);
+                }
+                self.identities.save()
+            }
+        };
+        if let Err(e) = result {
+            // Import failures belong to the open dialog; removal failures to the
+            // settings window.
+            if let Some(dialog) = &mut self.certificates.import {
+                dialog.error = Some(e);
+            } else {
+                self.certificates.error = Some(e);
+            }
+        }
+    }
+
+    fn import_identity(
+        &mut self,
+        entry: &crate::formats::keystore::KeystoreEntry,
+        host: &str,
+        file: &str,
+    ) -> Result<(), String> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let chain: Vec<CertificateDer<'static>> = entry
+            .chain
+            .iter()
+            .map(|der| CertificateDer::from(der.clone()))
+            .collect();
+        let key = PrivateKeyDer::try_from(entry.key.clone())
+            .map_err(|e| format!("{}: unusable private key ({e})", entry.alias))?;
+        // Never store a pair that the proxy could not use.
+        ClientIdentity::new(chain.clone(), key.clone_key())
+            .map_err(|e| format!("{}: {e}", entry.alias))?;
+
+        let (cert_path, key_path) =
+            crate::net::identity::write_identity(&format!("{file}-{}", entry.alias), &chain, &key)?;
+        let identity = ClientIdentity::from_files(&cert_path, &key_path)?;
+        for (old_cert, old_key) in self.identities.remove_hosts(&[host.to_owned()]) {
+            remove_identity_files(&old_cert, &old_key);
+        }
+        self.identities
+            .add(vec![host.to_owned()], identity, &cert_path, &key_path);
+        self.identities
+            .save()
+            .map_err(|e| format!("Could not write {}: {e}", IdentityStore::config_path().display()))?;
+        self.certificates.import = None;
+        self.notice = Some(format!(
+            "Client certificate for {host} imported from {file} — start a new capture to use it"
+        ));
+        Ok(())
     }
 
     fn run_export(&mut self, node: NodeId, kind: ExportKind) {
@@ -543,6 +626,8 @@ impl BogusMipsApp {
                 Some(&TOGGLE_INFO),
                 MenuAction::ToggleInfo,
             );
+            ui.separator();
+            entry(ui, "Settings…", true, None, MenuAction::Settings);
         });
         if let Some(action) = action {
             self.perform(ctx, action);
@@ -740,6 +825,8 @@ impl BogusMipsApp {
         let mut search_action = None;
         let mut net_action = None;
         let mut toggle = None;
+        let mut certificate_import = None;
+        let mut certificate_error = None;
         let panel = if self.show_sidebar {
             egui::SidePanel::left("sidebar")
                 .resizable(true)
@@ -793,6 +880,20 @@ impl BogusMipsApp {
                         if response.export.is_some() {
                             self.pending_export = response.export;
                         }
+                        if let Some(node) = response.use_as_certificate {
+                            if let NodeKind::File(file) = doc.package.nodes[node].kind {
+                                let name = doc.package.files[file].name().to_owned();
+                                if let Some(kind) = KeystoreKind::for_path(&name) {
+                                    match doc.package.read_file(file) {
+                                        Ok(data) => {
+                                            certificate_import =
+                                                Some((name, kind, data.bytes.to_vec()));
+                                        }
+                                        Err(e) => certificate_error = Some(e),
+                                    }
+                                }
+                            }
+                        }
                     }
                     (SideView::Explorer, None) => pick = tree_view::show_empty(ui),
                     (SideView::Search, doc) => {
@@ -823,6 +924,13 @@ impl BogusMipsApp {
             });
         if let Some(view) = toggle {
             self.toggle_view(ctx, view);
+        }
+        if let Some((file, kind, data)) = certificate_import {
+            self.certificates.import = Some(certificates::ImportDialog::new(file, kind, data));
+            self.certificates.error = None;
+        }
+        if let Some(error) = certificate_error {
+            self.notice = Some(format!("Could not read the keystore: {error}"));
         }
         match search_action {
             Some(SearchAction::Open { node, line, range }) => {
@@ -1171,6 +1279,28 @@ impl BogusMipsApp {
         }
 
         agent_panel::show_settings_modal(ctx, &mut self.agent, &mut self.agent_view);
+
+        // Client certificates: import dialog and settings window.
+        let import_action = self
+            .certificates
+            .import
+            .as_mut()
+            .and_then(|dialog| certificates::show_import(ctx, dialog));
+        if self
+            .certificates
+            .import
+            .as_ref()
+            .is_some_and(|dialog| dialog.close_requested)
+        {
+            self.certificates.import = None;
+        }
+        if let Some(action) = import_action {
+            self.apply_certificate_action(action);
+        }
+        let views = self.identities.views();
+        if let Some(action) = certificates::show_settings(ctx, &mut self.certificates, &views) {
+            self.apply_certificate_action(action);
+        }
 
         if let Some((title, error)) = self.error.clone() {
             let modal = egui::Modal::new(egui::Id::new("error_modal")).show(ctx, |ui| {
@@ -2120,4 +2250,59 @@ mod tests {
         app.document.as_mut().expect("loaded").tree.filter = "main".to_owned();
         frame(&ctx, &mut app);
     }
+
+    #[test]
+    fn imports_and_removes_client_certificates_from_settings() {
+        // Keep the identity store inside a temporary directory.
+        let dir = std::env::temp_dir().join(format!("bogusmips-app-certs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("identities.json");
+        // SAFETY: the store path is set before any thread reads it, and read by
+        // the single app instance created below.
+        unsafe { std::env::set_var("BOGUSMIPS_IDENTITIES", &config) };
+
+        let ctx = egui::Context::default();
+        let mut app = BogusMipsApp::with_context(&ctx, None);
+        app.identities = IdentityStore::empty();
+
+        // Import the BKS fixture for the mutual-TLS host.
+        let entries = crate::formats::keystore::read(
+            KeystoreKind::Bks,
+            include_bytes!("../media/test/client.bks"),
+            "bogusmips",
+        )
+        .unwrap();
+        app.apply_certificate_action(CertificateAction::Import {
+            entry: entries[0].clone(),
+            host: "ekap-app.vrs.de".to_owned(),
+            file: "assets/client.bks".to_owned(),
+        });
+        assert!(
+            app.certificates.error.is_none(),
+            "{:?}",
+            app.certificates.error
+        );
+        assert_eq!(app.identities.views().len(), 1);
+        assert!(app.identities.for_host("ekap-app.vrs.de").is_some());
+        let cert_path = dir.join("identities").join("assets-client.bks-client.pem");
+        assert!(cert_path.exists(), "{}", cert_path.display());
+        assert_eq!(IdentityStore::load_from(&config).0.len(), 1);
+
+        // The settings window can be opened and lists the identity.
+        app.perform(&ctx, MenuAction::Settings);
+        assert!(app.certificates.open);
+        assert_eq!(app.identities.views().len(), 1);
+        frame(&ctx, &mut app);
+        assert!(app.certificates.open, "the settings window stays open");
+
+        // Removing it drops the entry, the PEM files and the configuration.
+        app.apply_certificate_action(CertificateAction::Remove(0));
+        assert!(app.identities.is_empty());
+        assert!(!cert_path.exists());
+        assert_eq!(IdentityStore::load_from(&config).0.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

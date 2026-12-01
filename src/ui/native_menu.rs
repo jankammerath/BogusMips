@@ -45,6 +45,7 @@ impl NativeMenu {
         let search = item("Search", MenuAction::ShowSearch, shift_shortcut(Code::KeyF));
         let network = item("Network", MenuAction::ShowNetwork, shift_shortcut(Code::KeyN));
         let agent = item("AI Agent", MenuAction::ShowAgent, shift_shortcut(Code::KeyA));
+        let settings = item("Settings…", MenuAction::Settings, shortcut(Code::Comma));
         let toggle_info = item(
             "Hide File Information",
             MenuAction::ToggleInfo,
@@ -54,11 +55,13 @@ impl NativeMenu {
 
         let file = Submenu::new("&File", true);
         let view = Submenu::new("&View", true);
+        // On macOS the application menu conventionally holds the settings item.
         if cfg!(target_os = "macos") {
-            // The first submenu becomes the application menu.
             let app = Submenu::new("BogusMips", true);
             app.append_items(&[
                 &PredefinedMenuItem::about(Some("About BogusMips"), None),
+                &separator(),
+                &settings,
                 &separator(),
                 &PredefinedMenuItem::hide(None),
                 &PredefinedMenuItem::hide_others(None),
@@ -84,6 +87,9 @@ impl NativeMenu {
             &toggle_info,
         ])
         .ok()?;
+        if !cfg!(target_os = "macos") {
+            view.append_items(&[&separator(), &settings]).ok()?;
+        }
         menu.append_items(&[&file, &view]).ok()?;
         if cfg!(target_os = "macos") {
             let window = Submenu::new("Window", true);

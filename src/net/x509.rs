@@ -117,6 +117,87 @@ pub fn not_after(cert: &[u8]) -> Option<String> {
     time_string(not_after.tag, cert.get(not_after.content.clone())?)
 }
 
+/// The certificate's `subjectPublicKeyInfo` parameters: the named-curve OID and
+/// the public key bits.
+///
+/// Used to complete EC private keys that Java's `keytool` stores without the
+/// public key (ring requires it). Returns `None` for explicit curve parameters
+/// and for non-EC keys.
+pub fn subject_public_key(cert: &[u8]) -> Option<(&[u8], &[u8])> {
+    let subject = tbs(cert)?.subject;
+    let spki = read_tlv(cert, subject.next)?;
+    if spki.tag != 0x30 {
+        return None;
+    }
+    let algorithm = read_tlv(cert, spki.content.start)?;
+    if algorithm.tag != 0x30 {
+        return None;
+    }
+    let oid = read_tlv(cert, algorithm.content.start)?;
+    if oid.tag != 0x06 {
+        return None;
+    }
+    let params = read_tlv(cert, oid.next)?;
+    if params.tag != 0x06 {
+        return None;
+    }
+    let bits = read_tlv(cert, params.next)?;
+    if bits.tag != 0x03 {
+        return None;
+    }
+    let bits = cert.get(bits.content.clone())?;
+    // The first content byte of a BIT STRING is the number of unused bits.
+    let (_, key) = bits.split_first()?;
+    Some((cert.get(params.content.clone())?, key))
+}
+
+/// DER length encoding.
+fn der_length(len: usize) -> Vec<u8> {
+    if len < 0x80 {
+        return vec![len as u8];
+    }
+    let bytes: Vec<u8> = len
+        .to_be_bytes()
+        .iter()
+        .copied()
+        .skip_while(|b| *b == 0)
+        .collect();
+    let mut out = vec![0x80 | bytes.len() as u8];
+    out.extend_from_slice(&bytes);
+    out
+}
+
+/// Wraps `content` in a DER TLV with `tag`.
+pub fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&der_length(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+/// A DER `SEQUENCE` of already-encoded elements.
+pub fn der_sequence(parts: &[Vec<u8>]) -> Vec<u8> {
+    let content: Vec<u8> = parts.concat();
+    der_tlv(0x30, &content)
+}
+
+/// A DER `INTEGER` (small non-negative values only).
+pub fn der_integer(value: u8) -> Vec<u8> {
+    der_tlv(0x02, &[value])
+}
+
+/// A DER `BIT STRING` with no unused bits.
+pub fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut content = vec![0];
+    content.extend_from_slice(bytes);
+    der_tlv(0x03, &content)
+}
+
+/// A DER `OBJECT IDENTIFIER` from the OID's content bytes.
+pub fn der_oid(content: &[u8]) -> Vec<u8> {
+    der_tlv(0x06, content)
+}
+
 /// A short, printable summary of a DER certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertSummary {
