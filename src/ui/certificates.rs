@@ -28,6 +28,7 @@ pub struct ImportDialog {
     /// The keystore bytes, kept so the dialog can unlock them itself.
     data: Vec<u8>,
     pub password: String,
+    pub show_password: bool,
     pub host: String,
     /// Entries of the unlocked keystore, with the certificate they belong to.
     pub unlocked: Option<Vec<(KeystoreEntry, ClientCertInfo)>>,
@@ -44,6 +45,7 @@ impl ImportDialog {
             kind,
             data,
             password: String::new(),
+            show_password: false,
             host: String::new(),
             unlocked: None,
             selected: 0,
@@ -184,14 +186,22 @@ fn labelled_input<'a>(
 
 fn error_label(ui: &mut egui::Ui, error: &Option<String>) {
     if let Some(error) = error {
-        ui.add(
-            egui::Label::new(
-                RichText::new(error)
-                    .size(11.5)
-                    .color(Color32::from_rgb(0xf4, 0x8c, 0x8c)),
-            )
-            .wrap(),
-        );
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x3a, 0x1d, 0x1d))
+            .stroke(Stroke::new(1.0_f32, theme::ERROR))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(error)
+                            .size(11.5)
+                            .color(Color32::from_rgb(0xf4, 0x8c, 0x8c)),
+                    )
+                    .wrap(),
+                );
+            });
     }
 }
 
@@ -216,7 +226,8 @@ fn certificate_rows(ui: &mut egui::Ui, info: &ClientCertInfo) {
 /// The "use as client certificate" dialog for one keystore file.
 pub fn show_import(ctx: &egui::Context, dialog: &mut ImportDialog) -> Option<CertificateAction> {
     let screen = ctx.screen_rect();
-    let width = (screen.width() - 80.0).clamp(460.0, 620.0);
+    let width = (screen.width() - 80.0).clamp(440.0, 520.0);
+    let inner_w = width - 36.0;
     let mut action = None;
     let mut close_clicked = false;
     let mut unlock = false;
@@ -227,6 +238,7 @@ pub fn show_import(ctx: &egui::Context, dialog: &mut ImportDialog) -> Option<Cer
         .frame(modal_frame())
         .show(ctx, |ui| {
             ui.set_width(width);
+            ui.set_max_width(width);
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             let title = format!("Use {} as a client certificate", dialog.file);
             if dialog_title(
@@ -241,10 +253,12 @@ pub fn show_import(ctx: &egui::Context, dialog: &mut ImportDialog) -> Option<Cer
                 .inner_margin(egui::Margin {
                     left: 18,
                     right: 18,
-                    top: 12,
-                    bottom: 16,
+                    top: 14,
+                    bottom: 14,
                 })
                 .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.label(
                         RichText::new(format!(
                             "{} keystore found in this package",
@@ -254,92 +268,193 @@ pub fn show_import(ctx: &egui::Context, dialog: &mut ImportDialog) -> Option<Cer
                         .color(theme::TEXT_DIM),
                     );
                     ui.add_space(2.0);
-                    labelled_input(ui, "Password", &mut dialog.password, "keystore password");
-                    labelled_input(ui, "Host", &mut dialog.host, "ekap-app.vrs.de");
-                    error_label(ui, &dialog.error);
 
-                    match &dialog.unlocked {
-                        None => {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if theme::primary_button(ui, "Unlock keystore").clicked() {
-                                    unlock = true;
-                                }
-                                if ui.button("Cancel").clicked() {
-                                    close_clicked = true;
-                                }
-                            });
+                    // Password row with Show / Hide toggle.
+                    ui.label(RichText::new("Password").size(11.0).color(theme::TEXT_DIM));
+                    let mut submit_on_enter = false;
+                    ui.horizontal(|ui| {
+                        let btn_w = 50.0_f32;
+                        let edit_w = (inner_w - btn_w - 8.0).max(120.0);
+                        let resp = ui.add_sized(
+                            vec2(edit_w, 24.0),
+                            egui::TextEdit::singleline(&mut dialog.password)
+                                .password(!dialog.show_password)
+                                .hint_text("keystore password"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_on_enter = true;
                         }
-                        Some(entries) => {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("CERTIFICATES IN THIS KEYSTORE")
-                                    .size(10.5)
-                                    .family(theme::bold_family())
-                                    .color(theme::TEXT_DIM),
+                        let toggle_label = if dialog.show_password { "Hide" } else { "Show" };
+                        if ui
+                            .add_sized(
+                                vec2(btn_w, 24.0),
+                                egui::Button::new(RichText::new(toggle_label).size(11.5)),
+                            )
+                            .clicked()
+                        {
+                            dialog.show_password = !dialog.show_password;
+                        }
+                    });
+                    ui.add_space(2.0);
+
+                    // Host row.
+                    let host_resp = labelled_input(ui, "Host", &mut dialog.host, "example.com");
+                    if host_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_on_enter = true;
+                    }
+
+                    if submit_on_enter {
+                        if dialog.unlocked.is_none() {
+                            unlock = true;
+                        } else if !dialog.host.trim().is_empty() {
+                            import = true;
+                        }
+                    }
+
+                    if dialog.error.is_some() {
+                        ui.add_space(4.0);
+                        error_label(ui, &dialog.error);
+                    }
+
+                    if let Some(entries) = &dialog.unlocked {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("CERTIFICATES IN THIS KEYSTORE")
+                                .size(10.5)
+                                .family(theme::bold_family())
+                                .color(theme::TEXT_DIM),
+                        );
+                        for (index, (entry, info)) in entries.iter().enumerate() {
+                            let selected = index == dialog.selected;
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(inner_w, 54.0), Sense::click());
+                            let fill = if selected {
+                                theme::PILL
+                            } else if response.hovered() {
+                                theme::LIST_HOVER
+                            } else {
+                                theme::EDITOR
+                            };
+                            ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+                            if selected {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        rect.min + vec2(0.0, 6.0),
+                                        vec2(3.0, rect.height() - 12.0),
+                                    ),
+                                    CornerRadius::same(2),
+                                    theme::ACCENT,
+                                );
+                            }
+                            let mut row = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect.shrink2(vec2(12.0, 6.0)))
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            for (index, (entry, info)) in entries.iter().enumerate() {
-                                let selected = index == dialog.selected;
-                                let (rect, response) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 58.0),
-                                    Sense::click(),
-                                );
-                                let fill = if selected {
-                                    theme::PILL
-                                } else if response.hovered() {
-                                    theme::LIST_HOVER
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-                                let mut row = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(rect.shrink2(vec2(8.0, 6.0)))
-                                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                                );
-                                row.label(
-                                    RichText::new(format!(
-                                        "{} · {} certificate(s)",
-                                        entry.alias,
-                                        entry.chain.len()
-                                    ))
-                                    .size(11.5)
-                                    .family(theme::bold_family()),
-                                );
-                                row.label(
+                            row.label(
+                                RichText::new(format!(
+                                    "{} · {} certificate(s)",
+                                    entry.alias,
+                                    entry.chain.len()
+                                ))
+                                .size(11.5)
+                                .family(theme::bold_family())
+                                .color(theme::TEXT_BRIGHT),
+                            );
+                            row.add(
+                                egui::Label::new(
                                     RichText::new(info.subject.clone())
                                         .size(11.0)
                                         .color(theme::TEXT_DIM),
-                                );
-                                if response.clicked() {
-                                    dialog.selected = index;
-                                }
+                                )
+                                .truncate(),
+                            );
+                            if response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                dialog.selected = index;
                             }
-                            ui.add_space(6.0);
-                            let host = dialog.host.trim();
-                            let enabled = !host.is_empty();
-                            ui.horizontal(|ui| {
+                        }
+                    }
+                });
+
+            // Footer bar with full-width separator and right-aligned action buttons.
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0_f32, theme::SEPARATOR),
+            );
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: 18,
+                    right: 18,
+                    top: 10,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        let host = dialog.host.trim();
+                        let unlocked = dialog.unlocked.is_some();
+                        if unlocked && host.is_empty() {
+                            ui.label(
+                                RichText::new("Enter the host this identity is for")
+                                    .size(11.0)
+                                    .color(theme::TEXT_DIM),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if !unlocked {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Unlock keystore")
+                                                .size(12.0)
+                                                .color(theme::TEXT_BRIGHT),
+                                        )
+                                        .fill(theme::BUTTON)
+                                        .min_size(vec2(120.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    unlock = true;
+                                }
+                            } else {
+                                let enabled = !host.is_empty();
                                 let label = if enabled {
                                     format!("Use for {host}")
                                 } else {
                                     "Use for this host".to_owned()
                                 };
-                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(12.0)
+                                                .color(theme::TEXT_BRIGHT),
+                                        )
+                                        .fill(if enabled { theme::BUTTON } else { theme::PILL })
+                                        .min_size(vec2(120.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
                                     import = true;
                                 }
-                                if ui.button("Cancel").clicked() {
-                                    close_clicked = true;
-                                }
-                                if !enabled {
-                                    ui.label(
-                                        RichText::new("enter the host this identity is for")
-                                            .size(11.0)
-                                            .color(theme::TEXT_DIM),
-                                    );
-                                }
-                            });
-                        }
-                    }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Cancel").size(12.0))
+                                        .min_size(vec2(68.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    });
                 });
         });
 

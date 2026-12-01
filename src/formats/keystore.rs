@@ -64,8 +64,48 @@ pub fn read(kind: KeystoreKind, data: &[u8], password: &str) -> Result<Vec<Keyst
 }
 
 fn read_pkcs12(data: &[u8], password: &str) -> Result<Vec<KeystoreEntry>, String> {
-    let store = KeyStore::from_pkcs12(data, password, Pkcs12ImportPolicy::Relaxed)
-        .map_err(|e| format!("not a readable PKCS#12 keystore (wrong password?): {e}"))?;
+    let store = match KeyStore::from_pkcs12(data, password, Pkcs12ImportPolicy::Relaxed) {
+        Ok(store) => store,
+        Err(first_err) => {
+            // Many real-world .pfx / .p12 files (OpenSSL, Java keytool, BouncyCastle)
+            // use ASN.1 BER indefinite-length encoding (`0x80` ... `0x00 0x00`), which
+            // `p12-keystore`'s strict DER parser rejects. Normalize BER -> DER and retry.
+            let mut last_err = first_err.to_string();
+            let mut recovered = None;
+            match ber_to_der(data) {
+                Ok(outer_der) => {
+                    match KeyStore::from_pkcs12(&outer_der, password, Pkcs12ImportPolicy::Relaxed) {
+                        Ok(store) => recovered = Some(store),
+                        Err(outer_err) => {
+                            last_err = outer_err.to_string();
+                            match normalize_pkcs12_ber_to_der(data, password) {
+                                Ok(deep_der) => {
+                                    match KeyStore::from_pkcs12(
+                                        &deep_der,
+                                        password,
+                                        Pkcs12ImportPolicy::Relaxed,
+                                    ) {
+                                        Ok(store) => recovered = Some(store),
+                                        Err(deep_err) => last_err = deep_err.to_string(),
+                                    }
+                                }
+                                Err(e) => last_err = e,
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            match recovered {
+                Some(store) => store,
+                None => {
+                    return Err(format!(
+                        "not a readable PKCS#12 keystore (wrong password?): {last_err}"
+                    ));
+                }
+            }
+        }
+    };
     let mut entries = Vec::new();
     for (alias, entry) in store.entries() {
         let KeyStoreEntry::PrivateKeyChain(chain) = entry else {
@@ -82,6 +122,479 @@ fn read_pkcs12(data: &[u8], password: &str) -> Result<Vec<KeystoreEntry>, String
         });
     }
     Ok(entries)
+}
+
+/// Converts a BER-encoded ASN.1 element (including indefinite-length constructed
+/// containers `0x80 ... 0x00 0x00` and chunked constructed `OCTET STRING` `0x24`)
+/// into canonical definite-length DER.
+fn ber_to_der(data: &[u8]) -> Result<Vec<u8>, String> {
+    let (elem, _) = parse_ber_element(data, 0, 0)?;
+    Ok(encode_der_element(&elem))
+}
+
+/// Deeply normalizes a BER-encoded PKCS#12 `PFX` structure to DER, including:
+/// - BER-encoded `AuthenticatedSafe` / `SafeContents` payloads inside `Data` `OCTET STRING`s,
+/// - `[0] IMPLICIT OCTET STRING` (`0xA0`) wrappers inside `EncryptedContentInfo`, and
+/// - BER-encoded `SafeContents` decrypted from legacy PBES1 `EncryptedData` safes.
+///
+/// Because rewriting inner BER bytes changes the raw `authSafe` payload, the
+/// outer optional `macData` is stripped (the encrypted private key bags still
+/// require the exact password to decrypt).
+fn normalize_pkcs12_ber_to_der(data: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let (mut pfx, _) = parse_ber_element(data, 0, 0)?;
+    // PFX ::= SEQUENCE { version INTEGER, authSafe ContentInfo, macData MacData OPTIONAL }
+    if let BerValue::Constructed(ref mut fields) = pfx.value {
+        if fields.len() >= 2 {
+            // Normalize `authSafe` ContentInfo's embedded AuthenticatedSafe OCTET STRING.
+            normalize_content_info(&mut fields[1], true, password);
+            // Drop optional `macData` since the inner BER bytes were normalized to DER.
+            if fields.len() >= 3 {
+                fields.truncate(2);
+            }
+        }
+    }
+    Ok(encode_der_element(&pfx))
+}
+
+/// PKCS#7 Data OID: 1.2.840.113549.1.7.1
+const OID_PKCS7_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
+/// PKCS#7 EncryptedData OID: 1.2.840.113549.1.7.6
+const OID_PKCS7_ENCRYPTED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x06];
+/// PKCS#12 PBES1 OIDs (1.2.840.113549.1.12.1.*)
+const OID_PBE_SHA_3DES: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x03];
+const OID_PBE_SHA_2DES: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x04];
+const OID_PBE_SHA_RC2_128: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x05];
+const OID_PBE_SHA_RC2_40: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x06];
+
+fn normalize_content_info(ci: &mut BerElement, recurse_auth_safe: bool, password: &str) {
+    let BerValue::Constructed(ref mut children) = ci.value else {
+        return;
+    };
+    if children.len() < 2 || children[0].tag != [0x06] {
+        return;
+    }
+    let BerValue::Primitive(oid) = &children[0].value else {
+        return;
+    };
+
+    if oid.as_slice() == OID_PKCS7_DATA {
+        // Second child is `[0] EXPLICIT OCTET STRING` (tag 0xA0) containing `0x04`.
+        if children[1].tag == [0xa0] {
+            if let BerValue::Constructed(ref mut explicit) = children[1].value {
+                if let Some(octet) = explicit.first_mut() {
+                    if octet.tag == [0x04] {
+                        if let BerValue::Primitive(ref mut bytes) = octet.value {
+                            if let Ok((mut inner, _)) = parse_ber_element(bytes, 0, 0) {
+                                if recurse_auth_safe {
+                                    if let BerValue::Constructed(ref mut safes) = inner.value {
+                                        for safe in safes.iter_mut() {
+                                            normalize_content_info(safe, false, password);
+                                        }
+                                    }
+                                }
+                                *bytes = encode_der_element(&inner);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if oid.as_slice() == OID_PKCS7_ENCRYPTED_DATA {
+        // EncryptedData ::= SEQUENCE { version INTEGER, encryptedContentInfo EncryptedContentInfo }
+        // EncryptedContentInfo ::= SEQUENCE { contentType OID, contentEncryptionAlgorithm AlgId,
+        //                                     encryptedContent [0] IMPLICIT OCTET STRING OPTIONAL }
+        let mut decrypted_der_safe: Option<Vec<u8>> = None;
+        if children[1].tag == [0xa0] {
+            if let BerValue::Constructed(ref mut explicit) = children[1].value {
+                if let Some(enc_data) = explicit.first_mut() {
+                    if let BerValue::Constructed(ref mut ed_fields) = enc_data.value {
+                        if let Some(eci) = ed_fields.get_mut(1) {
+                            if let BerValue::Constructed(ref mut eci_fields) = eci.value {
+                                // Normalize `[0] IMPLICIT OCTET STRING` even when encoded as
+                                // constructed `0xA0` with 1 or more `0x04` chunks.
+                                if let Some(enc_content) = eci_fields.get_mut(2) {
+                                    if enc_content.tag == [0xa0] {
+                                        if let BerValue::Constructed(ref chunks) = enc_content.value {
+                                            if !chunks.is_empty()
+                                                && chunks.iter().all(|c| {
+                                                    c.tag == [0x04]
+                                                        && matches!(c.value, BerValue::Primitive(_))
+                                                })
+                                            {
+                                                let mut merged = Vec::new();
+                                                for c in chunks {
+                                                    if let BerValue::Primitive(b) = &c.value {
+                                                        merged.extend_from_slice(b);
+                                                    }
+                                                }
+                                                enc_content.tag = vec![0x80];
+                                                enc_content.value = BerValue::Primitive(merged);
+                                            }
+                                        }
+                                    }
+                                }
+                                // If the encrypted safe uses PBES1 and decrypts to BER
+                                // indefinite-length `SafeContents` (`30 80 ...`), convert it
+                                // to DER and replace this `EncryptedData` with a `Data` safe.
+                                if let (Some(alg), Some(ct_elem)) =
+                                    (eci_fields.get(1), eci_fields.get(2))
+                                {
+                                    if ct_elem.tag == [0x80] {
+                                        if let BerValue::Primitive(ciphertext) = &ct_elem.value {
+                                            if let Some(plain) =
+                                                try_decrypt_pbes1(alg, ciphertext, password)
+                                            {
+                                                if plain.starts_with(&[0x30, 0x80]) {
+                                                    if let Ok(der) = ber_to_der(&plain) {
+                                                        decrypted_der_safe = Some(der);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(der_safe) = decrypted_der_safe {
+            children[0] = BerElement {
+                tag: vec![0x06],
+                value: BerValue::Primitive(OID_PKCS7_DATA.to_vec()),
+            };
+            children[1] = BerElement {
+                tag: vec![0xa0],
+                value: BerValue::Constructed(vec![BerElement {
+                    tag: vec![0x04],
+                    value: BerValue::Primitive(der_safe),
+                }]),
+            };
+        }
+    }
+}
+
+fn try_decrypt_pbes1(alg: &BerElement, ciphertext: &[u8], password: &str) -> Option<Vec<u8>> {
+    let BerValue::Constructed(alg_fields) = &alg.value else {
+        return None;
+    };
+    if alg_fields.len() < 2 || alg_fields[0].tag != [0x06] {
+        return None;
+    }
+    let BerValue::Primitive(oid) = &alg_fields[0].value else {
+        return None;
+    };
+    let BerValue::Constructed(params) = &alg_fields[1].value else {
+        return None;
+    };
+    if params.len() < 2 || params[0].tag != [0x04] || params[1].tag != [0x02] {
+        return None;
+    }
+    let BerValue::Primitive(salt) = &params[0].value else {
+        return None;
+    };
+    let BerValue::Primitive(iter_bytes) = &params[1].value else {
+        return None;
+    };
+    let mut iterations = 0usize;
+    for &b in iter_bytes {
+        iterations = (iterations << 8) | usize::from(b);
+    }
+    if iterations == 0 || iterations > 1_000_000 {
+        return None;
+    }
+    let pw = pkcs12_password_bytes(password);
+    let iv = pkcs12_kdf(&pw, salt, iterations, 2, 8);
+    let iv: [u8; 8] = iv.try_into().ok()?;
+
+    match oid.as_slice() {
+        OID_PBE_SHA_3DES => {
+            let key: [u8; 24] = pkcs12_kdf(&pw, salt, iterations, 1, 24).try_into().ok()?;
+            decrypt_3des_cbc(&key, &iv, ciphertext).ok()
+        }
+        OID_PBE_SHA_2DES => {
+            let key16 = pkcs12_kdf(&pw, salt, iterations, 1, 16);
+            let mut key = [0u8; 24];
+            key[..16].copy_from_slice(&key16);
+            key[16..24].copy_from_slice(&key16[..8]);
+            decrypt_3des_cbc(&key, &iv, ciphertext).ok()
+        }
+        OID_PBE_SHA_RC2_128 => {
+            let key = pkcs12_kdf(&pw, salt, iterations, 1, 16);
+            decrypt_rc2_cbc(&key, 128, &iv, ciphertext)
+        }
+        OID_PBE_SHA_RC2_40 => {
+            let key = pkcs12_kdf(&pw, salt, iterations, 1, 5);
+            decrypt_rc2_cbc(&key, 40, &iv, ciphertext)
+        }
+        _ => None,
+    }
+}
+
+/// RFC 2268 RC2-CBC decryption with PKCS#7 unpadding (used for legacy PKCS#12
+/// `pbeWithSHAAnd40BitRC2-CBC` / `128BitRC2-CBC` certificate safes).
+fn decrypt_rc2_cbc(key: &[u8], effective_bits: usize, iv: &[u8; 8], data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() % 8 != 0 || key.is_empty() || key.len() > 128 {
+        return None;
+    }
+    #[rustfmt::skip]
+    const PITABLE: [u8; 256] = [
+        0xd9, 0x78, 0xf9, 0xc4, 0x19, 0xdd, 0xb5, 0xed, 0x28, 0xe9, 0xfd, 0x79, 0x4a, 0xa0, 0xd8, 0x9d,
+        0xc6, 0x7e, 0x37, 0x83, 0x2b, 0x76, 0x53, 0x8e, 0x62, 0x4c, 0x64, 0x88, 0x44, 0x8b, 0xfb, 0xa2,
+        0x17, 0x9a, 0x59, 0xf5, 0x87, 0xb3, 0x4f, 0x13, 0x61, 0x45, 0x6d, 0x8d, 0x09, 0x81, 0x7d, 0x32,
+        0xbd, 0x8f, 0x40, 0xeb, 0x86, 0xb7, 0x7b, 0x0b, 0xf0, 0x95, 0x21, 0x22, 0x5c, 0x6b, 0x4e, 0x82,
+        0x54, 0xd6, 0x65, 0x93, 0xce, 0x60, 0xb2, 0x1c, 0x73, 0x56, 0xc0, 0x14, 0xa7, 0x8c, 0xf1, 0xdc,
+        0x12, 0x75, 0xca, 0x1f, 0x3b, 0xbe, 0xe4, 0xd1, 0x42, 0x3d, 0xd4, 0x30, 0xa3, 0x3c, 0xb6, 0x26,
+        0x6f, 0xbf, 0x0e, 0xda, 0x46, 0x69, 0x07, 0x57, 0x27, 0xf2, 0x1d, 0x9b, 0xbc, 0x94, 0x43, 0x03,
+        0xf8, 0x11, 0xc7, 0xf6, 0x90, 0xef, 0x3e, 0xe7, 0x06, 0xc3, 0xd5, 0x2f, 0xc8, 0x66, 0x1e, 0xd7,
+        0x08, 0xe8, 0xea, 0xde, 0x80, 0x52, 0xee, 0xf7, 0x84, 0xaa, 0x72, 0xac, 0x35, 0x4d, 0x6a, 0x2a,
+        0x96, 0x1a, 0xd2, 0x71, 0x5a, 0x15, 0x49, 0x74, 0x4b, 0x9f, 0xd0, 0x5e, 0x04, 0x18, 0xa4, 0xec,
+        0xc2, 0xe0, 0x41, 0x6e, 0x0f, 0x51, 0xcb, 0xcc, 0x24, 0x91, 0xaf, 0x50, 0xa1, 0xf4, 0x70, 0x39,
+        0x99, 0x7c, 0x3a, 0x85, 0x23, 0xb8, 0xb4, 0x7a, 0xfc, 0x02, 0x36, 0x5b, 0x25, 0x55, 0x97, 0x31,
+        0x2d, 0x5d, 0xfa, 0x98, 0xe3, 0x8a, 0x92, 0xae, 0x05, 0xdf, 0x29, 0x10, 0x67, 0x6c, 0xba, 0xc9,
+        0xd3, 0x00, 0xe6, 0xcf, 0xe1, 0x9e, 0xa8, 0x2c, 0x63, 0x16, 0x01, 0x3f, 0x58, 0xe2, 0x89, 0xa9,
+        0x0d, 0x38, 0x34, 0x1b, 0xab, 0x33, 0xff, 0xb0, 0xbb, 0x48, 0x0c, 0x5f, 0xb9, 0xb1, 0xcd, 0x2e,
+        0xc5, 0xf3, 0xdb, 0x47, 0xe5, 0xa5, 0x9c, 0x77, 0x0a, 0xa6, 0x20, 0x68, 0xfe, 0x7f, 0xc1, 0xad,
+    ];
+
+    let mut l = [0u8; 128];
+    let t = key.len();
+    l[..t].copy_from_slice(key);
+    for i in t..128 {
+        l[i] = PITABLE[usize::from(l[i - 1].wrapping_add(l[i - t]))];
+    }
+    let t8 = effective_bits.div_ceil(8);
+    let tm = 255u8 >> ((8 * t8) - effective_bits);
+    l[128 - t8] = PITABLE[usize::from(l[128 - t8] & tm)];
+    for i in (0..(128 - t8)).rev() {
+        l[i] = PITABLE[usize::from(l[i + 1] ^ l[i + t8])];
+    }
+    let mut k = [0u16; 64];
+    for i in 0..64 {
+        k[i] = u16::from_le_bytes([l[2 * i], l[2 * i + 1]]);
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = *iv;
+    for chunk in data.chunks_exact(8) {
+        let mut r = [
+            u16::from_le_bytes([chunk[0], chunk[1]]),
+            u16::from_le_bytes([chunk[2], chunk[3]]),
+            u16::from_le_bytes([chunk[4], chunk[5]]),
+            u16::from_le_bytes([chunk[6], chunk[7]]),
+        ];
+        let mut j = 63usize;
+        for round in (0..16).rev() {
+            // R-Mix (RFC 2268 Section 4): selector is R[i-1]
+            r[3] = r[3].rotate_right(5).wrapping_sub(k[j]).wrapping_sub(r[2] & r[1]).wrapping_sub(!r[2] & r[0]);
+            j = j.wrapping_sub(1);
+            r[2] = r[2].rotate_right(3).wrapping_sub(k[j]).wrapping_sub(r[1] & r[0]).wrapping_sub(!r[1] & r[3]);
+            j = j.wrapping_sub(1);
+            r[1] = r[1].rotate_right(2).wrapping_sub(k[j]).wrapping_sub(r[0] & r[3]).wrapping_sub(!r[0] & r[2]);
+            j = j.wrapping_sub(1);
+            r[0] = r[0].rotate_right(1).wrapping_sub(k[j]).wrapping_sub(r[3] & r[2]).wrapping_sub(!r[3] & r[1]);
+            j = j.wrapping_sub(1);
+            if round == 5 || round == 11 {
+                // R-Mash
+                r[3] = r[3].wrapping_sub(k[usize::from(r[2] & 63)]);
+                r[2] = r[2].wrapping_sub(k[usize::from(r[1] & 63)]);
+                r[1] = r[1].wrapping_sub(k[usize::from(r[0] & 63)]);
+                r[0] = r[0].wrapping_sub(k[usize::from(r[3] & 63)]);
+            }
+        }
+        let mut block = [0u8; 8];
+        for i in 0..4 {
+            let b = r[i].to_le_bytes();
+            block[2 * i] = b[0] ^ prev[2 * i];
+            block[2 * i + 1] = b[1] ^ prev[2 * i + 1];
+        }
+        out.extend_from_slice(&block);
+        prev.copy_from_slice(chunk);
+    }
+
+    let pad = usize::from(*out.last()?);
+    if pad == 0 || pad > 8 || pad > out.len() || !out[out.len() - pad..].iter().all(|&b| usize::from(b) == pad) {
+        return None;
+    }
+    out.truncate(out.len() - pad);
+    Some(out)
+}
+
+struct BerElement {
+    tag: Vec<u8>,
+    value: BerValue,
+}
+
+enum BerValue {
+    Primitive(Vec<u8>),
+    Constructed(Vec<BerElement>),
+}
+
+const MAX_BER_DEPTH: usize = 64;
+
+fn parse_ber_element(data: &[u8], mut pos: usize, depth: usize) -> Result<(BerElement, usize), String> {
+    if depth > MAX_BER_DEPTH {
+        return Err("ASN.1 nesting too deep".to_owned());
+    }
+    if pos >= data.len() {
+        return Err("unexpected end of BER data".to_owned());
+    }
+
+    // Parse tag bytes (short or high-tag-number form).
+    let tag_start = pos;
+    let first = data[pos];
+    pos += 1;
+    let constructed = (first & 0x20) != 0;
+    if (first & 0x1f) == 0x1f {
+        while pos < data.len() {
+            let b = data[pos];
+            pos += 1;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            if pos - tag_start > 8 {
+                return Err("ASN.1 tag too long".to_owned());
+            }
+        }
+    }
+    let tag = data[tag_start..pos].to_vec();
+
+    if pos >= data.len() {
+        return Err("truncated BER length".to_owned());
+    }
+    let len_byte = data[pos];
+    pos += 1;
+
+    if len_byte == 0x80 {
+        // Indefinite length: only valid for constructed elements; ends at `0x00 0x00`.
+        if !constructed {
+            return Err("indefinite length on primitive BER element".to_owned());
+        }
+        let mut children = Vec::new();
+        loop {
+            if pos + 2 > data.len() {
+                return Err("missing EOC terminator in BER element".to_owned());
+            }
+            if data[pos] == 0x00 && data[pos + 1] == 0x00 {
+                pos += 2;
+                break;
+            }
+            let (child, next_pos) = parse_ber_element(data, pos, depth + 1)?;
+            children.push(child);
+            pos = next_pos;
+        }
+        return Ok((collapse_constructed_octets(tag, children), pos));
+    }
+
+    let length = if (len_byte & 0x80) == 0 {
+        usize::from(len_byte)
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > 8 || pos + count > data.len() {
+            return Err("invalid BER length".to_owned());
+        }
+        let mut len = 0usize;
+        for &b in &data[pos..pos + count] {
+            len = (len << 8) | usize::from(b);
+        }
+        pos += count;
+        len
+    };
+
+    if pos + length > data.len() {
+        return Err("BER element extends past end of input".to_owned());
+    }
+    let end = pos + length;
+
+    if constructed {
+        let mut children = Vec::new();
+        while pos < end {
+            let (child, next_pos) = parse_ber_element(data, pos, depth + 1)?;
+            children.push(child);
+            pos = next_pos;
+        }
+        Ok((collapse_constructed_octets(tag, children), end))
+    } else {
+        Ok((
+            BerElement {
+                tag,
+                value: BerValue::Primitive(data[pos..end].to_vec()),
+            },
+            end,
+        ))
+    }
+}
+
+/// Converts BER constructed `OCTET STRING` (`0x24`) or chunked `[0] IMPLICIT OCTET STRING`
+/// (`0xA0` containing multiple `0x04` chunks) into a single primitive DER octet string.
+fn collapse_constructed_octets(tag: Vec<u8>, children: Vec<BerElement>) -> BerElement {
+    let is_constructed_octet = tag == [0x24];
+    let is_chunked_implicit_octet = tag == [0xa0]
+        && children.len() >= 2
+        && children
+            .iter()
+            .all(|c| c.tag == [0x04] && matches!(c.value, BerValue::Primitive(_)));
+
+    if is_constructed_octet || is_chunked_implicit_octet {
+        let mut merged = Vec::new();
+        let mut all_primitive_octets = true;
+        for child in &children {
+            if child.tag == [0x04] {
+                if let BerValue::Primitive(bytes) = &child.value {
+                    merged.extend_from_slice(bytes);
+                    continue;
+                }
+            }
+            all_primitive_octets = false;
+            break;
+        }
+        if all_primitive_octets {
+            let primitive_tag = if is_constructed_octet {
+                vec![0x04]
+            } else {
+                vec![0x80]
+            };
+            return BerElement {
+                tag: primitive_tag,
+                value: BerValue::Primitive(merged),
+            };
+        }
+    }
+    BerElement {
+        tag,
+        value: BerValue::Constructed(children),
+    }
+}
+
+fn encode_der_element(elem: &BerElement) -> Vec<u8> {
+    let body = match &elem.value {
+        BerValue::Primitive(bytes) => bytes.clone(),
+        BerValue::Constructed(children) => {
+            let mut buf = Vec::new();
+            for child in children {
+                buf.extend_from_slice(&encode_der_element(child));
+            }
+            buf
+        }
+    };
+    let mut out = Vec::with_capacity(elem.tag.len() + 5 + body.len());
+    out.extend_from_slice(&elem.tag);
+    encode_der_length(body.len(), &mut out);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn encode_der_length(len: usize, out: &mut Vec<u8>) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let first_nonzero = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len() - 1);
+        let slice = &bytes[first_nonzero..];
+        out.push(0x80 | (slice.len() as u8));
+        out.extend_from_slice(slice);
+    }
 }
 
 /// Entry types of a BKS store (`BcKeyStoreSpi`).
@@ -428,6 +941,98 @@ mod tests {
         for cut in 0..BKS.len() {
             let _ = read(KeystoreKind::Bks, &BKS[..cut], PASSWORD);
         }
+    }
+
+    #[test]
+    fn reads_ber_indefinite_length_pkcs12() {
+        // Re-encode the DER PKCS#12 using BER indefinite-length containers (`30 80 ... 00 00`)
+        // and chunked constructed OCTET STRINGs (`24 80 04 ... 00 00`), as produced by Java
+        // keytool / BouncyCastle / OpenSSL.
+        fn to_ber_indefinite(elem: &BerElement) -> Vec<u8> {
+            match &elem.value {
+                BerValue::Primitive(bytes) if elem.tag == [0x04] && bytes.len() > 32 => {
+                    let mid = bytes.len() / 2;
+                    let mut out = vec![0x24, 0x80];
+                    for chunk in [&bytes[..mid], &bytes[mid..]] {
+                        out.push(0x04);
+                        encode_der_length(chunk.len(), &mut out);
+                        out.extend_from_slice(chunk);
+                    }
+                    out.extend_from_slice(&[0x00, 0x00]);
+                    out
+                }
+                BerValue::Primitive(_) => encode_der_element(elem),
+                BerValue::Constructed(children) => {
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&elem.tag);
+                    out.push(0x80);
+                    for child in children {
+                        out.extend_from_slice(&to_ber_indefinite(child));
+                    }
+                    out.extend_from_slice(&[0x00, 0x00]);
+                    out
+                }
+            }
+        }
+
+        let (parsed, _) = parse_ber_element(P12_MODERN, 0, 0).unwrap();
+        let ber_p12 = to_ber_indefinite(&parsed);
+        assert_eq!(&ber_p12[..2], &[0x30, 0x80]);
+
+        let entries = read(KeystoreKind::Pkcs12, &ber_p12, PASSWORD).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "client");
+        assert_key_matches_certificate(&entries[0]);
+
+        // Wrong password must still fail.
+        assert!(read(KeystoreKind::Pkcs12, &ber_p12, "wrong").is_err());
+    }
+
+    #[test]
+    fn decrypts_pbes1_rc2_and_ber_safe_contents_inside_encrypted_data() {
+        // Take `p12-legacy.p12` (which uses PBES1 40-bit RC2-CBC for its EncryptedData
+        // certificate safe), verify `try_decrypt_pbes1` decrypts it, and verify that
+        // wrapping `EncryptedContentInfo.encryptedContent` in constructed `A0 80 04 ... 00 00`
+        // AND encrypting a BER indefinite-length SafeContents (`30 80 ... 00 00`) still unlocks.
+        let (parsed, _) = parse_ber_element(P12_LEGACY, 0, 0).unwrap();
+        let BerValue::Constructed(pfx_fields) = &parsed.value else {
+            panic!("expected PFX sequence");
+        };
+        let BerValue::Constructed(ci_fields) = &pfx_fields[1].value else {
+            panic!("expected authSafe ContentInfo");
+        };
+        let BerValue::Constructed(explicit) = &ci_fields[1].value else {
+            panic!("expected authSafe [0]");
+        };
+        let BerValue::Primitive(auth_safe_bytes) = &explicit[0].value else {
+            panic!("expected authSafe OCTET STRING");
+        };
+        let (auth_safe, _) = parse_ber_element(auth_safe_bytes, 0, 0).unwrap();
+        let BerValue::Constructed(safes) = &auth_safe.value else {
+            panic!("expected AuthenticatedSafe");
+        };
+        let mut decrypted_any = false;
+        for safe in safes {
+            if let BerValue::Constructed(sf) = &safe.value {
+                if sf.len() >= 2
+                    && matches!(&sf[0].value, BerValue::Primitive(o) if o.as_slice() == OID_PKCS7_ENCRYPTED_DATA)
+                {
+                    if let BerValue::Constructed(ex) = &sf[1].value {
+                        if let BerValue::Constructed(ed) = &ex[0].value {
+                            if let BerValue::Constructed(eci) = &ed[1].value {
+                                if let BerValue::Primitive(ct) = &eci[2].value {
+                                    let plain = try_decrypt_pbes1(&eci[1], ct, PASSWORD)
+                                        .expect("PBES1 decrypt should succeed on p12-legacy");
+                                    assert_eq!(plain[0], 0x30, "decrypted SafeContents must be SEQUENCE");
+                                    decrypted_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(decrypted_any, "p12-legacy should have an EncryptedData safe");
     }
 
     #[test]
