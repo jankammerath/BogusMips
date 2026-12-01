@@ -812,6 +812,18 @@ pub fn flow_sections(flow: &Flow) -> Vec<InfoSection> {
     );
 
     let mut sections = vec![general, sizes];
+    // The client certificate the app presented on this connection (mutual TLS).
+    if let Some(cert) = &flow.client_cert {
+        let mut tls = InfoSection::new("TLS");
+        tls.row("Client certificate", cert.subject.clone());
+        tls.row("Issuer", cert.issuer.clone());
+        tls.row("Valid until", cert.not_after.clone());
+        tls.row("Client cert SHA-256", cert.fingerprint.clone());
+        if cert.chain_len > 1 {
+            tls.row("Chain", format!("{} certificates", cert.chain_len));
+        }
+        sections.push(tls);
+    }
     if !content.rows.is_empty() {
         sections.push(content);
     }

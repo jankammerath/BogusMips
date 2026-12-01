@@ -58,9 +58,37 @@ Caveats — what cannot be decrypted:
 
 - **Chrome and WebView / Chromium-based apps.** Modern Chromium (the Chrome browser, Android System WebView, and the Cronet networking library) validates server certificates with the **Chrome Root Store**, which ignores user- or admin-installed system CAs. Such apps show `ERR_CERT_AUTHORITY_INVALID`; their traffic reaches the proxy but the TLS handshake is rejected. Many hybrid apps (Cordova/Capacitor/Ionic) render in a WebView and fall into this category.
 - **Apps with certificate pinning**, which only accept a specific known certificate.
+- **Origins that require a client certificate** (mutual TLS), which reject the proxy's upstream connection with `received fatal alert: CertificateRequired` until an identity is configured — see [Mutual TLS](#mutual-tls-client-certificates) below.
 - **Google's own services** (Play Services / GMS traffic to `*.google.com`), which additionally require Certificate Transparency.
 
 What *is* decrypted: apps using the Android **system trust store** — `HttpURLConnection`, OkHttp/Retrofit, Conscrypt and most native networking. (Already-running cached system processes are not re-forked, so they may keep showing trust-anchor errors until restarted; this does not affect the launched target app.)
+
+#### Mutual TLS (client certificates)
+
+Some origins expect the app to present a client certificate. The proxy terminates the app's TLS, so it has to present that identity on its own upstream connection; without one the origin answers `received fatal alert: CertificateRequired` (TLS alert 116) and the flow shows as `ERR`.
+
+Add identities to `~/.config/bogusmips/identities.json` (overridable with the `BOGUSMIPS_IDENTITIES` environment variable), as PEM files: the certificate chain with the leaf **first** and any intermediates after it, plus the PEM private key (`PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY`):
+
+```json
+{
+  "identities": [
+    {
+      "hosts": ["ekap-app.vrs.de", "*.vrs.de"],
+      "cert": "/Users/me/identities/vrs-client.pem",
+      "key": "/Users/me/identities/vrs-client.key"
+    }
+  ]
+}
+```
+
+`hosts` accepts exact host names, `*.example.com` suffix patterns, and `*`. Identities are only used for matching origins; every other host is still contacted without client authentication. Loading problems (missing file, key that does not match the certificate) are reported in the Network view log when a capture starts.
+
+To get the identity out of the app:
+
+- Bundle in the package: check `assets/` for `*.p12`/`*.pfx`/`*.bks`/`*.jks` or a PEM pair; convert with `openssl pkcs12 -in id.p12 -clcerts -nokeys -out id.pem` and `openssl pkcs12 -in id.p12 -nocerts -nodes -out id.key`.
+- Device keychain / `AndroidKeyStore`: hook `java.security.KeyStore` (`aliases`, `getKey`) and `javax.net.ssl.X509ExtendedKeyManager` (`chooseClientAlias`, `getCertificateChain`, `getPrivateKey`) with a Frida script, and export the key when `PrivateKey.getEncoded()` returns bytes. Android Keystore keys that are hardware-backed cannot be exported; those need the key to be re-imported as a software key or a signing bridge.
+
+The proxy asks the app for its client certificate as well (optional, so hosts without mTLS are unaffected) and shows what the app presented in the request information panel (**TLS** section). The issuers of the configured identities are sent as `certificate_authorities` hints, which is what makes Android's `KeyManager` pick the matching alias instead of answering with an empty certificate list.
 
 **Custom Frida & CodeShare scripts.** Under **Frida scripts** in the Network view, you can add any number of Frida scripts and individually toggle which ones to inject via [frida-gadget](https://frida.re/docs/gadget/) (`wrap.<package>` / `LD_PRELOAD`) for a capture session:
 - **Frida CodeShare projects** by slug (`dzonerzy/aesinfo`), CLI syntax (`frida --codeshare dzonerzy/aesinfo`), or URL (`https://codeshare.frida.re/@dzonerzy/aesinfo/`) — fetched from the CodeShare API and cached under `~/.cache/bogusmips/codeshare/`.
@@ -128,8 +156,10 @@ src/
 │   ├── ca.rs            # proxy CA + per-host leaf certificates (rcgen)
 │   ├── bypass.rs        # user-defined Frida & CodeShare scripts (frida-gadget)
 │   ├── http.rs          # HTTP/1.x request/response parsing (chunked, gzip)
+│   ├── identity.rs      # client identities for mutual TLS (identities.json)
 │   ├── proxy.rs         # MITM proxy: CONNECT, TLS terminate, re-originate, capture
 │   ├── capture.rs       # thread-safe captured-flow store
+│   ├── x509.rs          # minimal certificate inspection (subject, validity, SHA-256)
 │   ├── emulator.rs      # adb/emulator control (root, CA install, proxy, launch)
 │   └── controller.rs    # background start/stop orchestration state machine
 ├── beautify/            # whitespace-only pretty-printers: JSON, XML/HTML, CSS, JavaScript

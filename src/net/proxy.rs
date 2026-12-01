@@ -17,18 +17,26 @@
 //! Every request is re-originated to the real server so the full response can
 //! be captured.
 
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, RootCertStore,
+    ServerConfig, ServerConnection, SignatureScheme, StreamOwned,
+};
 
 use super::ca::{CertAuthority, SniResolver};
 use super::capture::{Capture, RequestInfo, Scheme};
 use super::http::{self, Request, Response};
+use super::identity::{ClientCertInfo, IdentityStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -138,6 +146,98 @@ fn send_simple(client: &mut impl Write, status: &str, message: &str) {
     let _ = client.flush();
 }
 
+/// The proxy's app-facing client-certificate verifier.
+///
+/// The proxy is a debugging tool, not a PKI: every chain the app presents is
+/// accepted (it is captured and shown in the UI instead), and presenting one is
+/// optional so hosts without mutual TLS keep working. `hints` holds the issuers
+/// of the configured identities, which are sent as `certificate_authorities` in
+/// the TLS `CertificateRequest` — Android's `KeyManagerImpl` only picks an alias
+/// whose issuer chain matches them.
+pub struct AcceptPresentedClientCert {
+    hints: Vec<DistinguishedName>,
+    mandatory: bool,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for AcceptPresentedClientCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptPresentedClientCert")
+            .field("hints", &self.hints.len())
+            .field("mandatory", &self.mandatory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AcceptPresentedClientCert {
+    pub fn new(hints: Vec<DistinguishedName>) -> Self {
+        Self {
+            hints,
+            mandatory: false,
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+
+    /// Requires the app to present a certificate; used to model a strict mTLS
+    /// origin in tests.
+    pub fn required(hints: Vec<DistinguishedName>) -> Self {
+        Self {
+            mandatory: true,
+            ..Self::new(hints)
+        }
+    }
+}
+
+impl ClientCertVerifier for AcceptPresentedClientCert {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.hints
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        // Keep rejecting garbage: a chain rustls cannot decode would also make
+        // `ClientCertInfo::from_chain` useless.
+        if end_entity.is_empty() && intermediates.is_empty() {
+            return Err(rustls::Error::NoCertificatesPresented);
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 /// Forwards one request to the origin and returns the response.
 fn forward(
     connector: &dyn OriginConnector,
@@ -171,12 +271,14 @@ fn forward(
 /// keeping the connection alive. `fixed_authority` is set for MITM'd HTTPS
 /// (from `CONNECT` or the TLS `ClientHello` SNI); transparent and explicit
 /// HTTP (or SNI-less TLS) derive the authority from the request target or
-/// `Host` header.
+/// `Host` header. `client_cert` is the certificate the app presented on this
+/// connection, recorded with every flow it carries.
 pub fn run_session<S: Read + Write>(
     stream: S,
     scheme: Scheme,
     fixed_authority: Option<String>,
     first: Option<Request>,
+    client_cert: Option<ClientCertInfo>,
     connector: &dyn OriginConnector,
     capture: &Capture,
 ) {
@@ -201,7 +303,8 @@ pub fn run_session<S: Read + Write>(
             break;
         };
 
-        let info = RequestInfo::from_request(scheme, &authority, &req, req.body.len() + 256);
+        let info = RequestInfo::from_request(scheme, &authority, &req, req.body.len() + 256)
+            .with_client_cert(client_cert.clone());
         let pending_flow = capture.start(&info);
 
         match forward(connector, scheme, &authority, &req) {
@@ -221,7 +324,7 @@ pub fn run_session<S: Read + Write>(
                 }
             }
             Err(e) => {
-                capture.finish_error(&pending_flow, e.to_string());
+                capture.finish_error(&pending_flow, describe_origin_error(&e, &authority));
                 send_simple(reader.get_mut(), "502 Bad Gateway", &format!("Proxy error: {e}"));
                 break;
             }
@@ -229,22 +332,69 @@ pub fn run_session<S: Read + Write>(
     }
 }
 
-/// Connects to real origin servers, using TLS (with the system/webpki roots)
-/// for HTTPS.
+/// Turns an origin error into something actionable.
+///
+/// A TLS 1.3 origin that requires mutual TLS aborts the handshake with
+/// `CertificateRequired` when the proxy presents no client certificate; the raw
+/// rustls text (`received fatal alert: CertificateRequired`) does not say what
+/// to do about it.
+fn describe_origin_error(error: &io::Error, authority: &str) -> String {
+    let raw = error.to_string();
+    if !raw.contains("CertificateRequired") {
+        return raw;
+    }
+    let (host, _) = authority_parts(authority, Scheme::Https);
+    let config = super::identity::IdentityStore::config_path();
+    format!(
+        "{raw} – {host} requires a client certificate (mTLS) and the proxy presented none. \
+         Add the app's client certificate and key to {} (\u{201c}hosts\u{201d}: [\u{201c}{host}\u{201d}]).",
+        config.display()
+    )
+}
+
+/// Connects to real origin servers, using TLS (with the webpki roots) for
+/// HTTPS. Hosts with a configured client identity are connected with mutual
+/// TLS; every other host is connected without client authentication, as before.
 struct NetConnector {
-    client_config: Arc<ClientConfig>,
+    roots: RootCertStore,
+    identities: Arc<IdentityStore>,
+    /// One `ClientConfig` per host, because the client-certificate resolver is
+    /// per config while the identity is per host.
+    configs: Mutex<HashMap<String, Arc<ClientConfig>>>,
 }
 
 impl NetConnector {
-    fn new() -> Self {
+    fn new(identities: Arc<IdentityStore>) -> Self {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        Self::with_roots(roots, identities)
+    }
+
+    fn with_roots(roots: RootCertStore, identities: Arc<IdentityStore>) -> Self {
         Self {
-            client_config: Arc::new(config),
+            roots,
+            identities,
+            configs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The client config for `host`: with the configured identity when there is
+    /// one, otherwise without client authentication.
+    fn config_for(&self, host: &str) -> Arc<ClientConfig> {
+        if let Some(existing) = self.configs.lock().unwrap().get(host) {
+            return existing.clone();
+        }
+        let builder = ClientConfig::builder().with_root_certificates(self.roots.clone());
+        let config = match self.identities.for_host(host) {
+            Some(identity) => builder.with_client_cert_resolver(identity),
+            None => builder.with_no_client_auth(),
+        };
+        let config = Arc::new(config);
+        self.configs
+            .lock()
+            .unwrap()
+            .insert(host.to_owned(), config.clone());
+        config
     }
 }
 
@@ -257,10 +407,10 @@ impl OriginConnector for NetConnector {
         match scheme {
             Scheme::Http => Ok(Box::new(tcp)),
             Scheme::Https => {
-                let server_name = ServerName::try_from(host)
+                let server_name = ServerName::try_from(host.clone())
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
                     .to_owned();
-                let conn = ClientConnection::new(self.client_config.clone(), server_name)
+                let conn = ClientConnection::new(self.config_for(&host), server_name)
                     .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
                 Ok(Box::new(StreamOwned::new(conn, tcp)))
             }
@@ -277,9 +427,22 @@ pub struct Proxy {
 
 impl Proxy {
     /// Binds to `127.0.0.1` (reachable from the emulator as `10.0.2.2`) and
-    /// starts accepting in a background thread.
+    /// starts accepting in a background thread. Origins are contacted without
+    /// client authentication.
     pub fn start(ca: Arc<CertAuthority>, capture: Arc<Capture>) -> io::Result<Proxy> {
-        Self::start_with_connector(ca, capture, Arc::new(NetConnector::new()))
+        Self::start_with_identities(ca, capture, IdentityStore::empty())
+    }
+
+    /// Like [`Proxy::start`], but origins matching one of `identities` are
+    /// contacted with mutual TLS.
+    pub fn start_with_identities(
+        ca: Arc<CertAuthority>,
+        capture: Arc<Capture>,
+        identities: IdentityStore,
+    ) -> io::Result<Proxy> {
+        let identities = Arc::new(identities);
+        let connector = Arc::new(NetConnector::new(identities.clone()));
+        Self::start_with(ca, capture, identities, connector)
     }
 
     /// Like [`Proxy::start`] but with a custom origin connector (for tests).
@@ -288,12 +451,27 @@ impl Proxy {
         capture: Arc<Capture>,
         connector: Arc<dyn OriginConnector>,
     ) -> io::Result<Proxy> {
+        Self::start_with(ca, capture, Arc::new(IdentityStore::empty()), connector)
+    }
+
+    fn start_with(
+        ca: Arc<CertAuthority>,
+        capture: Arc<Capture>,
+        identities: Arc<IdentityStore>,
+        connector: Arc<dyn OriginConnector>,
+    ) -> io::Result<Proxy> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
+        // Ask the app for its client certificate (mutual TLS) but do not
+        // require one, so hosts without mTLS keep working. The hints are the
+        // issuers of the configured identities, which is what makes Android's
+        // `KeyManager` pick the matching alias.
         let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
+            .with_client_cert_verifier(Arc::new(AcceptPresentedClientCert::new(
+                identities.hint_subjects(),
+            )))
             .with_cert_resolver(Arc::new(SniResolver(ca)));
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let server_config = Arc::new(server_config);
@@ -389,12 +567,14 @@ fn handle_connection(mut stream: TcpStream, ctx: &ProxyThreads) {
                 }
             }
             let authority = conn.server_name().map(|host| format!("{host}:443"));
+            let client_cert = presented_client_cert(&conn);
             let tls = StreamOwned::new(conn, stream);
             run_session(
                 tls,
                 Scheme::Https,
                 authority,
                 None,
+                client_cert,
                 ctx.connector.as_ref(),
                 &ctx.capture,
             );
@@ -419,17 +599,26 @@ fn handle_connection(mut stream: TcpStream, ctx: &ProxyThreads) {
         {
             return;
         }
-        let tcp = reader.into_inner();
-        let conn = match ServerConnection::new(ctx.server_config.clone()) {
+        let mut tcp = reader.into_inner();
+        // Complete the handshake up front so the client certificate the app
+        // presents is known before the first request is recorded.
+        let mut conn = match ServerConnection::new(ctx.server_config.clone()) {
             Ok(conn) => conn,
             Err(_) => return,
         };
+        while conn.is_handshaking() {
+            if conn.complete_io(&mut tcp).is_err() {
+                return;
+            }
+        }
+        let client_cert = presented_client_cert(&conn);
         let tls = StreamOwned::new(conn, tcp);
         run_session(
             tls,
             Scheme::Https,
             Some(authority),
             None,
+            client_cert,
             ctx.connector.as_ref(),
             &ctx.capture,
         );
@@ -440,10 +629,18 @@ fn handle_connection(mut stream: TcpStream, ctx: &ProxyThreads) {
             Scheme::Http,
             None,
             Some(first),
+            None,
             ctx.connector.as_ref(),
             &ctx.capture,
         );
     }
+}
+
+/// The client certificate the app presented on this TLS connection (mutual
+/// TLS), summarized for display.
+fn presented_client_cert(conn: &ServerConnection) -> Option<ClientCertInfo> {
+    let chain = conn.peer_certificates()?;
+    ClientCertInfo::from_chain(chain)
 }
 
 /// Connects a TCP stream to `addr`, used when configuring the emulator.
@@ -556,6 +753,7 @@ mod tests {
             client,
             scheme,
             fixed.map(str::to_owned),
+            None,
             None,
             connector,
             &capture,
@@ -927,6 +1125,268 @@ mod tests {
         assert_eq!(flow.status, Some(200));
         assert!(reply.contains("200 OK"));
     }
+
+    /// A TLS origin that records the client certificate the proxy presents and
+    /// answers one request with `200 OK`. `require_client_cert` models a
+    /// mutual-TLS endpoint such as `ekap-app.vrs.de`.
+    fn start_mtls_origin(
+        ca: Arc<CertAuthority>,
+        require_client_cert: bool,
+    ) -> (u16, Arc<Mutex<Vec<ClientCertInfo>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<ClientCertInfo>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        std::thread::spawn(move || {
+            let builder = if require_client_cert {
+                ServerConfig::builder().with_client_cert_verifier(Arc::new(
+                    AcceptPresentedClientCert::required(Vec::new()),
+                ))
+            } else {
+                ServerConfig::builder().with_no_client_auth()
+            };
+            let mut config = builder.with_cert_resolver(Arc::new(SniResolver(ca)));
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let config = Arc::new(config);
+            // Serve up to four connections: the proxy may retry.
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let Ok(mut conn) = ServerConnection::new(config.clone()) else {
+                    return;
+                };
+                while conn.is_handshaking() {
+                    if conn.complete_io(&mut stream).is_err() {
+                        break;
+                    }
+                }
+                if conn.is_handshaking() {
+                    continue;
+                }
+                if let Some(info) = conn
+                    .peer_certificates()
+                    .and_then(ClientCertInfo::from_chain)
+                {
+                    recorder.lock().unwrap().push(info);
+                }
+                let mut tls = StreamOwned::new(conn, stream);
+                let mut request = Vec::new();
+                let mut buf = [0u8; 512];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nmtls");
+                let _ = tls.flush();
+            }
+        });
+        (port, seen)
+    }
+
+    /// A self-signed client identity, as an app would present it.
+    fn client_identity() -> crate::net::identity::ClientIdentity {
+        use rcgen::{CertificateParams, DnType, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "ekap-app-client");
+        let cert = params.self_signed(&key).unwrap();
+        crate::net::identity::ClientIdentity::from_pem(&cert.pem(), &key.serialize_pem()).unwrap()
+    }
+
+    fn trusted_roots(ca: &CertAuthority) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(
+                ca.ca_cert_der().to_vec(),
+            ))
+            .unwrap();
+        roots
+    }
+
+    /// Issues one request through the proxy to `authority` over an intercepted
+    /// HTTPS tunnel and returns whatever the client received.
+    fn request_through_proxy(proxy_port: u16, ca: &CertAuthority, authority: &str) -> String {
+        use rustls::pki_types::CertificateDer;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .unwrap();
+        let client_config = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            tcp,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = [0u8; 128];
+        let n = tcp.read(&mut buf).unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).contains("200"),
+            "no tunnel"
+        );
+
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(client_config, name).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        write!(tls, "GET /ticket HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 256];
+        for _ in 0..10 {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(k) => {
+                    reply.extend_from_slice(&chunk[..k]);
+                    if reply.windows(4).any(|w| w == b"mtls") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[test]
+    fn origin_requiring_client_cert_reports_mtls_without_identity() {
+        let ca = Arc::new(CertAuthority::new().unwrap());
+        let (origin_port, seen) = start_mtls_origin(ca.clone(), true);
+        let capture = Arc::new(Capture::new());
+        let connector = Arc::new(NetConnector::with_roots(
+            trusted_roots(&ca),
+            Arc::new(IdentityStore::empty()),
+        ));
+        let proxy = Proxy::start_with_connector(ca.clone(), capture.clone(), connector).unwrap();
+
+        let reply = request_through_proxy(proxy.port(), &ca, &format!("localhost:{origin_port}"));
+        assert!(reply.contains("502 Bad Gateway"), "{reply}");
+
+        let flow = &capture.snapshot()[0];
+        let error = flow.error.clone().unwrap_or_default();
+        assert!(error.contains("CertificateRequired"), "{error}");
+        assert!(
+            error.contains("requires a client certificate (mTLS)"),
+            "{error}"
+        );
+        // The origin never saw a certificate, exactly like the reported bug.
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn configured_identity_is_presented_to_the_origin() {
+        let ca = Arc::new(CertAuthority::new().unwrap());
+        let (origin_port, seen) = start_mtls_origin(ca.clone(), true);
+        let capture = Arc::new(Capture::new());
+        let mut identities = IdentityStore::empty();
+        identities.add(vec!["localhost".to_owned()], client_identity(), "test");
+        let connector = Arc::new(NetConnector::with_roots(
+            trusted_roots(&ca),
+            Arc::new(identities),
+        ));
+        let proxy = Proxy::start_with_connector(ca.clone(), capture.clone(), connector).unwrap();
+
+        let reply = request_through_proxy(proxy.port(), &ca, &format!("localhost:{origin_port}"));
+        assert!(
+            reply.contains("200 OK") && reply.contains("mtls"),
+            "{reply}"
+        );
+
+        let flow = &capture.snapshot()[0];
+        assert_eq!(flow.status, Some(200));
+        assert!(flow.error.is_none());
+
+        let presented = seen.lock().unwrap().clone();
+        assert_eq!(presented.len(), 1, "the origin saw no client certificate");
+        assert!(
+            presented[0].subject.contains("CN=ekap-app-client"),
+            "{}",
+            presented[0].subject
+        );
+    }
+
+    #[test]
+    fn presents_no_certificate_to_origins_without_an_identity() {
+        let ca = Arc::new(CertAuthority::new().unwrap());
+        let (origin_port, seen) = start_mtls_origin(ca.clone(), false);
+        let capture = Arc::new(Capture::new());
+        let mut identities = IdentityStore::empty();
+        // Configured for a different host only.
+        identities.add(
+            vec!["ekap-app.vrs.de".to_owned()],
+            client_identity(),
+            "test",
+        );
+        let connector = Arc::new(NetConnector::with_roots(
+            trusted_roots(&ca),
+            Arc::new(identities),
+        ));
+        let proxy = Proxy::start_with_connector(ca.clone(), capture.clone(), connector).unwrap();
+
+        let reply = request_through_proxy(proxy.port(), &ca, &format!("localhost:{origin_port}"));
+        assert!(reply.contains("200 OK"), "{reply}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+
+
+    #[test]
+    fn hints_the_configured_identity_issuers_downstream() {
+        let mut identities = IdentityStore::empty();
+        identities.add(
+            vec!["ekap-app.vrs.de".to_owned()],
+            client_identity(),
+            "test",
+        );
+        let hints = identities.hint_subjects();
+        assert_eq!(hints.len(), 1);
+
+        let verifier = AcceptPresentedClientCert::new(hints);
+        // Requesting a certificate must stay optional for hosts without mTLS.
+        assert!(verifier.offer_client_auth());
+        assert!(!verifier.client_auth_mandatory());
+        assert_eq!(verifier.root_hint_subjects().len(), 1);
+        assert!(!verifier.supported_verify_schemes().is_empty());
+        assert!(AcceptPresentedClientCert::required(Vec::new()).client_auth_mandatory());
+        // A missing certificate is only an error for the mandatory variant.
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+        assert!(
+            verifier
+                .verify_client_cert(&CertificateDer::from(Vec::new()), &[], now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn explains_that_an_origin_requires_a_client_certificate() {
+        let alert = io::Error::new(
+            io::ErrorKind::Other,
+            "received fatal alert: CertificateRequired",
+        );
+        let message = describe_origin_error(&alert, "ekap-app.vrs.de:443");
+        assert!(message.contains("ekap-app.vrs.de"), "{message}");
+        assert!(
+            message.contains("requires a client certificate (mTLS)"),
+            "{message}"
+        );
+        assert!(message.contains("identities.json"), "{message}");
+
+        // Every other origin error is passed through unchanged.
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(describe_origin_error(&refused, "h:443"), "refused");
+    }
+
 
     #[test]
     fn helpers() {

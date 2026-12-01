@@ -4,4 +4,6 @@ pub mod controller;
 pub mod bypass;
 pub mod emulator;
 pub mod http;
+pub mod identity;
 pub mod proxy;
+pub mod x509;

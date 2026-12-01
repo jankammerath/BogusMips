@@ -16,6 +16,8 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use time::{Duration, OffsetDateTime};
 
+use super::x509;
+
 /// A generated CA and a cache of leaf certificates signed by it.
 pub struct CertAuthority {
     issuer: Issuer<'static, KeyPair>,
@@ -146,52 +148,11 @@ impl std::fmt::Debug for CertAuthority {
     }
 }
 
-/// `(tag, content range, next offset)` for the DER TLV at `pos`.
-fn read_tlv(data: &[u8], pos: usize) -> Option<(u8, std::ops::Range<usize>, usize)> {
-    let tag = *data.get(pos)?;
-    let first_len = *data.get(pos + 1)?;
-    let (len, header) = if first_len & 0x80 == 0 {
-        (first_len as usize, 2)
-    } else {
-        let n = (first_len & 0x7f) as usize;
-        if n == 0 || n > 4 {
-            return None;
-        }
-        let mut len = 0usize;
-        for i in 0..n {
-            len = (len << 8) | *data.get(pos + 2 + i)? as usize;
-        }
-        (len, 2 + n)
-    };
-    let start = pos + header;
-    let end = start.checked_add(len)?;
-    if end > data.len() {
-        return None;
-    }
-    Some((tag, start..end, end))
-}
-
-/// The DER bytes of a certificate's subject Name, including its SEQUENCE
-/// header (what OpenSSL hashes for the trust-anchor file name).
-fn subject_der(cert: &[u8]) -> Option<&[u8]> {
-    let (_, cert_body, _) = read_tlv(cert, 0)?; // Certificate SEQUENCE
-    let (_, tbs, _) = read_tlv(cert, cert_body.start)?; // tbsCertificate SEQUENCE
-    let mut pos = tbs.start;
-    // tbs children: [0] version?, serial, sigAlg, issuer, validity, subject, ...
-    let (first_tag, _, after_first) = read_tlv(cert, pos)?;
-    pos = if first_tag == 0xa0 { after_first } else { pos };
-    // Skip serial, sigAlg, issuer, validity to reach subject (the 5th here).
-    for _ in 0..4 {
-        let (_, _, next) = read_tlv(cert, pos)?;
-        pos = next;
-    }
-    let start = pos;
-    let (_, _, end) = read_tlv(cert, pos)?;
-    cert.get(start..end)
-}
-
+/// OpenSSL's "old" subject hash, which Android uses for the file name of a
+/// system trust anchor: the MD5 of the DER subject `Name` (SEQUENCE header
+/// included), read as a little-endian `u32`.
 fn subject_hash_old(cert: &[u8]) -> u32 {
-    let subject = subject_der(cert).unwrap_or(&[]);
+    let subject = x509::subject_der(cert).unwrap_or(&[]);
     let digest = Md5::digest(subject);
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
 }

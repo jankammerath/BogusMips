@@ -270,6 +270,13 @@ fn format_flow_detail(flow: &Flow, max_body_chars: usize) -> String {
         .unwrap_or_else(|| flow.error.clone().unwrap_or_else(|| "pending".to_owned()));
     let _ = writeln!(out, "URL: {} {}", flow.method, flow.url());
     let _ = writeln!(out, "Status: {status}");
+    if let Some(cert) = &flow.client_cert {
+        let _ = writeln!(
+            out,
+            "Client certificate: {} (issuer {}, valid until {})",
+            cert.subject, cert.issuer, cert.not_after
+        );
+    }
     if let Some(d) = flow.duration {
         let _ = writeln!(out, "Duration: {} ms", d.as_millis());
     }

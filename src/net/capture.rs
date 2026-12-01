@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use super::http::{Headers, Request, Response, decode_for_display};
+use super::identity::ClientCertInfo;
 
 /// Keep at most this many flows, dropping the oldest.
 const MAX_FLOWS: usize = 10_000;
@@ -42,6 +43,9 @@ pub struct Flow {
     pub resp_headers: Headers,
     pub resp_body: Vec<u8>,
     pub error: Option<String>,
+    /// The client certificate the app presented to the proxy for this
+    /// connection (mutual TLS), if it presented one.
+    pub client_cert: Option<ClientCertInfo>,
     pub started_at: SystemTime,
     pub duration: Option<std::time::Duration>,
     pub req_wire_size: usize,
@@ -86,6 +90,9 @@ pub struct RequestInfo {
     pub headers: Headers,
     pub body: Vec<u8>,
     pub wire_size: usize,
+    /// The client certificate presented on the TLS connection this request
+    /// arrived on, if any.
+    pub client_cert: Option<ClientCertInfo>,
 }
 
 impl RequestInfo {
@@ -107,7 +114,14 @@ impl RequestInfo {
             headers: req.headers.clone(),
             body: req.body.clone(),
             wire_size,
+            client_cert: None,
         }
+    }
+
+    /// Attaches the client certificate presented on this connection.
+    pub fn with_client_cert(mut self, client_cert: Option<ClientCertInfo>) -> Self {
+        self.client_cert = client_cert;
+        self
     }
 }
 
@@ -156,6 +170,7 @@ impl Capture {
             resp_headers: Headers::default(),
             resp_body: Vec::new(),
             error: None,
+            client_cert: info.client_cert.clone(),
             started_at: SystemTime::now(),
             duration: None,
             req_wire_size: info.wire_size,
@@ -283,6 +298,27 @@ mod tests {
         let flow = &capture.snapshot()[0];
         assert_eq!(flow.error.as_deref(), Some("connection refused"));
         assert_eq!(flow.url(), "http://x/");
+    }
+
+    #[test]
+    fn records_the_presented_client_certificate() {
+        let capture = Capture::new();
+        let request = req(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        let cert = ClientCertInfo {
+            subject: "CN=app-client".to_owned(),
+            issuer: "CN=VRS Client CA".to_owned(),
+            not_after: "2027-01-01 00:00:00Z".to_owned(),
+            fingerprint: "AA:BB".to_owned(),
+            chain_len: 2,
+        };
+        let info = RequestInfo::from_request(Scheme::Https, "x:443", &request, 10)
+            .with_client_cert(Some(cert.clone()));
+        capture.start(&info);
+        assert_eq!(capture.snapshot()[0].client_cert.as_ref(), Some(&cert));
+
+        // Connections without a client certificate keep the field empty.
+        let plain = RequestInfo::from_request(Scheme::Https, "x:443", &request, 10);
+        assert!(plain.client_cert.is_none());
     }
 
     #[test]

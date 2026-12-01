@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::ca::CertAuthority;
 use super::bypass;
+use super::ca::CertAuthority;
 use super::capture::Capture;
 use super::emulator::{Emulator, Sdk};
+use super::identity;
 use super::proxy::Proxy;
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -343,7 +344,24 @@ fn run_session(
     }
 
     set_phase(Phase::StartingProxy, "Starting the interception proxy");
-    let proxy = match Proxy::start(ca.clone(), capture) {
+    // Client identities for mutual-TLS origins (`~/.config/bogusmips/identities.json`).
+    let (identities, identity_problems) = identity::IdentityStore::load();
+    {
+        let mut status = status.lock().unwrap();
+        for problem in identity_problems {
+            status.log(format!("Client identity: {problem}"));
+        }
+        if !identities.is_empty() {
+            let list = identities
+                .describe()
+                .into_iter()
+                .map(|(hosts, source, cert)| format!("{hosts} ({}, {source})", cert.subject))
+                .collect::<Vec<_>>()
+                .join("; ");
+            status.log(format!("Client identities for mutual TLS: {list}"));
+        }
+    }
+    let proxy = match Proxy::start_with_identities(ca.clone(), capture, identities) {
         Ok(proxy) => proxy,
         Err(e) => return fail(format!("could not start the proxy: {e}")),
     };
