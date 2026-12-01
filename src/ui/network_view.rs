@@ -146,15 +146,18 @@ pub fn show(
 ) -> Option<NetworkAction> {
     theme::view_title(ui, "Network");
     let Some((controller, avds, state, selected)) = doc else {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new("Open a package to capture its traffic.").color(theme::TEXT_DIM));
-        });
-        ui.add_space(8.0);
         let mut action = None;
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(12, 0))
             .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Open a package to capture its traffic.")
+                            .color(theme::TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
                 if theme::primary_button(ui, "Open APK or XAPK").clicked() {
                     action = Some(NetworkAction::PickFile);
                 }
@@ -183,6 +186,7 @@ pub fn show(
                         state.avd.clone()
                     })
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for avd in avds {
                             let label = if avd.rootable {

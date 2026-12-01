@@ -62,7 +62,8 @@ pub fn show(
     ctx_summary: &ContextSummary<'_>,
 ) -> Option<AgentPanelAction> {
     let mut action = None;
-    ui.set_max_width(ui.available_width());
+    let panel_rect = ui.max_rect();
+    ui.set_max_width(panel_rect.width());
 
     // Top provider & model bar.
     provider_bar(ui, agent, state);
@@ -82,7 +83,8 @@ pub fn show(
 
     // Reserve space at the bottom for the prompt input box (~86px), using the
     // remaining height for the scrollable message history.
-    let available = ui.available_rect_before_wrap();
+    let mut available = ui.available_rect_before_wrap();
+    available.max.x = available.max.x.min(panel_rect.right());
     let input_height = 84.0_f32.min((available.height() * 0.35).max(64.0));
     let history_height = (available.height() - input_height - 6.0).max(40.0);
 
@@ -139,10 +141,12 @@ fn provider_bar(
     egui::Frame::NONE
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            let total_w = ui.max_rect().width();
-            let combo_w = ((total_w - 8.0) * 0.45).max(70.0);
+            let total_w = ui.available_width();
+            let gap = 6.0_f32;
+            let combo_w = ((total_w - gap) * 0.40).clamp(64.0, 140.0);
+            let model_w = (total_w - combo_w - gap).max(60.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = gap;
                 let active_label = agent.config.active().display_name().to_owned();
                 let entries: Vec<(String, String)> = agent
                     .config
@@ -154,6 +158,7 @@ fn provider_bar(
                 egui::ComboBox::from_id_salt("agent_provider")
                     .selected_text(&active_label)
                     .width(combo_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for (id, label) in &entries {
                             if ui
@@ -175,7 +180,6 @@ fn provider_bar(
                 let active_id = agent.config.active().id.clone();
                 let provider_kind = agent.config.active().provider;
                 let current_model = agent.config.active().effective_model().to_owned();
-                let model_w = (ui.available_width() - 4.0).max(60.0);
 
                 let fetched_state = agent.models_for(&active_id).cloned();
                 let presets = provider_kind.preset_models();
@@ -183,6 +187,7 @@ fn provider_bar(
                 egui::ComboBox::from_id_salt(("agent_model_preset", &active_id))
                     .selected_text(&current_model)
                     .width(model_w)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         ensure_models = true;
 
@@ -524,6 +529,7 @@ pub fn show_settings_modal(
                     egui::ComboBox::from_id_salt("agent_new_provider_kind")
                         .selected_text(state.new_provider_kind.short_label())
                         .width(combo_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for p in Provider::ALL {
                                 ui.selectable_value(&mut state.new_provider_kind, p, p.label());
@@ -597,6 +603,7 @@ pub fn show_settings_modal(
                                 ))
                                 .selected_text(current_kind.label())
                                 .width(type_w)
+                                .truncate()
                                 .show_ui(ui, |ui| {
                                     for p in Provider::ALL {
                                         ui.selectable_value(&mut chosen_kind, p, p.label());
@@ -772,6 +779,7 @@ pub fn show_settings_modal(
                                     ))
                                     .selected_text(&current_model)
                                     .width(picker_w)
+                                    .truncate()
                                     .show_ui(ui, |ui| {
                                         for m in &ms.models {
                                             if ui
@@ -1192,28 +1200,28 @@ fn prompt_box(
                 .hint_text("Ask about source code, resources, or traffic…");
             ui.add(edit);
 
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_send = !busy && !state.prompt.trim().is_empty();
+                let send_resp = ui.add_enabled(
+                    can_send,
+                    egui::Button::new(RichText::new("Ask").size(11.5).color(theme::TEXT_BRIGHT))
+                        .fill(if can_send { theme::BUTTON } else { theme::PILL }),
+                );
+                if (send_resp.clicked() || enter_pressed) && can_send {
+                    let text = std::mem::take(&mut state.prompt);
+                    action = Some(AgentPanelAction::SendPrompt(text));
+                }
                 let active = agent.config.active();
                 let model = active.effective_model();
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{} · {model}", active.display_name()))
-                            .size(10.5)
-                            .color(theme::TEXT_DIM),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_send = !busy && !state.prompt.trim().is_empty();
-                    let send_resp = ui.add_enabled(
-                        can_send,
-                        egui::Button::new(RichText::new("Ask").size(11.5).color(theme::TEXT_BRIGHT))
-                            .fill(if can_send { theme::BUTTON } else { theme::PILL }),
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{} · {model}", active.display_name()))
+                                .size(10.5)
+                                .color(theme::TEXT_DIM),
+                        )
+                        .truncate(),
                     );
-                    if (send_resp.clicked() || enter_pressed) && can_send {
-                        let text = std::mem::take(&mut state.prompt);
-                        action = Some(AgentPanelAction::SendPrompt(text));
-                    }
                 });
             });
         });

@@ -2051,6 +2051,40 @@ mod tests {
         assert!(!app.agent_view.show_settings);
     }
 
+    #[test]
+    fn left_and_right_sidebars_do_not_overflow_with_long_model_names() {
+        let ctx = egui::Context::default();
+        let mut app = BogusMipsApp::with_context(&ctx, None);
+        app.agent.config.active_mut().model =
+            "grok-4.20-0309-non-reasoning-very-long-model-identifier".to_owned();
+        app.show_view(&ctx, SideView::Search);
+
+        // Render two frames so panel widths settle, then check widget bounds.
+        frame(&ctx, &mut app);
+        let output = ctx.run(input(vec![]), |ctx| app.ui(ctx));
+        let texts = texts_of(&output);
+
+        // Right sidebar "Ask" button must remain visible inside the 1280px window.
+        let (ask_pos, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Ask")
+            .expect("Ask button drawn inside right sidebar");
+        assert!(
+            ask_pos.x > 960.0 && ask_pos.x < 1272.0,
+            "Ask button overflowed right sidebar: {ask_pos:?}"
+        );
+
+        // Left sidebar Search empty state button must fit inside the left sidebar (< 360px).
+        let (open_pos, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Open APK or XAPK")
+            .expect("Open button drawn in Search sidebar");
+        assert!(
+            open_pos.x < 350.0,
+            "Open button overflowed left sidebar: {open_pos:?}"
+        );
+    }
+
     fn node_named(package: &Package, label: &str) -> NodeId {
         package.nodes.iter().position(|n| n.label == label).unwrap()
     }

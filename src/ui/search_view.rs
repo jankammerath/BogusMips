@@ -180,10 +180,11 @@ fn status_line(ui: &mut egui::Ui, ctl: &SearchController) {
         }
     };
     if !text.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.add(egui::Label::new(RichText::new(text).color(color).size(12.0)).wrap());
-        });
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(12, 0))
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).color(color).size(12.0)).wrap());
+            });
     }
 }
 
@@ -334,17 +335,18 @@ pub fn show(
     progress_bar(ui, busy);
     theme::view_title(ui, "Search");
     let Some((pkg, ctl, state)) = doc else {
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Open a package to search its contents.").color(theme::TEXT_DIM),
-            );
-        });
-        ui.add_space(8.0);
         let mut action = None;
         egui::Frame::NONE
             .inner_margin(Margin::symmetric(12, 0))
             .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Open a package to search its contents.")
+                            .color(theme::TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
                 if theme::primary_button(ui, "Open APK or XAPK").clicked() {
                     action = Some(SearchAction::PickFile);
                 }
