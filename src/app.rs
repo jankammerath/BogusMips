@@ -159,6 +159,8 @@ impl BogusMipsApp {
         let mut app = Self::with_context(&cc.egui_ctx, initial_file);
         app.frida_config = crate::net::bypass::FridaConfig::load();
         app.persist_frida = true;
+        app.agent
+            .enable_chat_persistence(crate::agent::default_chats_dir());
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             app.native_menu = crate::ui::native_menu::NativeMenu::install(cc);
@@ -1239,6 +1241,11 @@ impl BogusMipsApp {
             self.start_loading(ctx, path);
         }
         self.poll_loading(ctx);
+        let apk_key = self
+            .document
+            .as_ref()
+            .map(|d| crate::agent::apk_key_for_package(&d.package));
+        self.agent.set_active_apk(apk_key.as_deref());
         self.agent.poll();
         if let Some(doc) = &mut self.document {
             doc.search.poll(&doc.package, ctx);

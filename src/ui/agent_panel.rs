@@ -270,6 +270,7 @@ fn provider_bar(
         agent.ensure_models_loaded(&active_id, &egui_ctx);
     }
     if changed {
+        agent.sync_active_chat();
         let _ = agent.config.save();
     }
 }
@@ -879,6 +880,7 @@ pub fn show_settings_modal(
         agent.fetch_models_for(&active_id, ctx);
     }
     if changed {
+        agent.sync_active_chat();
         let _ = agent.config.save();
     }
     if close_clicked || modal.should_close() {
