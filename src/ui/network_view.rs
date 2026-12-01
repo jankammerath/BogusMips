@@ -144,6 +144,8 @@ pub fn show(
     ui: &mut egui::Ui,
     doc: Option<(&NetworkController, &[Avd], &mut NetworkViewState, Option<u64>)>,
 ) -> Option<NetworkAction> {
+    let panel_width = ui.max_rect().width();
+    ui.set_max_width(panel_width);
     theme::view_title(ui, "Network");
     let Some((controller, avds, state, selected)) = doc else {
         let mut action = None;
@@ -282,52 +284,53 @@ fn frida_scripts_block(
     let mut add_requested = false;
     ui.add_enabled_ui(!running, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let buttons_width = 66.0;
-            let input_width = (ui.available_width() - buttons_width).max(60.0);
-            let input_resp = egui::Frame::NONE
-                .fill(theme::INPUT)
-                .stroke(Stroke::new(1.0, theme::INPUT))
-                .corner_radius(2)
-                .inner_margin(egui::Margin {
-                    left: 6,
-                    right: 4,
-                    top: 3,
-                    bottom: 3,
-                })
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.script_input)
-                            .id(egui::Id::new(FRIDA_SCRIPT_INPUT_ID))
-                            .frame(false)
-                            .hint_text("dzonerzy/aesinfo or script.js")
-                            .desired_width(input_width - 10.0),
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icons::button(ui, Icon::Files, 22.0, "Browse for a local Frida script (.js)…")
+                    .clicked()
+                {
+                    action = Some(NetworkAction::PickFridaScript);
+                }
+                if ui
+                    .add_enabled(
+                        !state.script_input.trim().is_empty(),
+                        egui::Button::new("Add").min_size(vec2(38.0, 22.0)),
                     )
-                })
-                .inner
-                .on_hover_text(
-                    "Add a Frida script by CodeShare slug (e.g. dzonerzy/aesinfo or \
-                     frida --codeshare dzonerzy/aesinfo), https:// URL, or local .js path.",
-                );
+                    .on_hover_text("Add Frida script")
+                    .clicked()
+                {
+                    add_requested = true;
+                }
+                let input_width = (ui.available_width() - 10.0).max(40.0);
+                let input_resp = egui::Frame::NONE
+                    .fill(theme::INPUT)
+                    .stroke(Stroke::new(1.0_f32, theme::INPUT))
+                    .corner_radius(2)
+                    .inner_margin(egui::Margin {
+                        left: 6,
+                        right: 4,
+                        top: 3,
+                        bottom: 3,
+                    })
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.script_input)
+                                .id(egui::Id::new(FRIDA_SCRIPT_INPUT_ID))
+                                .frame(false)
+                                .hint_text("dzonerzy/aesinfo or script.js")
+                                .desired_width(input_width),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Add a Frida script by CodeShare slug (e.g. dzonerzy/aesinfo or \
+                         frida --codeshare dzonerzy/aesinfo), https:// URL, or local .js path.",
+                    );
 
-            if input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                add_requested = true;
-            }
-            if ui
-                .add_enabled(
-                    !state.script_input.trim().is_empty(),
-                    egui::Button::new("Add").min_size(vec2(38.0, 22.0)),
-                )
-                .on_hover_text("Add Frida script")
-                .clicked()
-            {
-                add_requested = true;
-            }
-            if icons::button(ui, Icon::Files, 22.0, "Browse for a local Frida script (.js)…")
-                .clicked()
-            {
-                action = Some(NetworkAction::PickFridaScript);
-            }
+                if input_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    add_requested = true;
+                }
+            });
         });
     });
 
@@ -348,7 +351,9 @@ fn frida_scripts_block(
         ScrollArea::vertical()
             .id_salt("frida_scripts")
             .max_height(96.0)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 for (idx, entry) in state.scripts.iter_mut().enumerate() {
                     let tooltip = ScriptSource::parse(&entry.spec)
                         .map(|s| s.description())
@@ -358,16 +363,8 @@ fn frida_scripts_block(
                         .find(|(s, _)| s == &entry.spec)
                         .map(|(_, st)| st);
                     ui.horizontal(|ui| {
-                        ui.add_enabled_ui(!running, |ui| {
-                            if ui
-                                .checkbox(&mut entry.enabled, &entry.spec)
-                                .on_hover_text(tooltip)
-                                .changed()
-                            {
-                                toggled = true;
-                            }
-                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             ui.add_enabled_ui(!running, |ui| {
                                 if icons::button(ui, Icon::Close, 18.0, "Remove script").clicked() {
                                     remove_idx = Some(idx);
@@ -378,6 +375,29 @@ fn frida_scripts_block(
                                     script_state_badge(ui, st);
                                 }
                             }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add_enabled_ui(!running, |ui| {
+                                    if ui
+                                        .checkbox(&mut entry.enabled, "")
+                                        .on_hover_text(&tooltip)
+                                        .changed()
+                                    {
+                                        toggled = true;
+                                    }
+                                    let label_resp = ui
+                                        .add(
+                                            egui::Label::new(&entry.spec)
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                        )
+                                        .on_hover_text(&tooltip);
+                                    if label_resp.clicked() {
+                                        entry.enabled = !entry.enabled;
+                                        toggled = true;
+                                    }
+                                });
+                            });
                         });
                     });
                 }
@@ -532,8 +552,10 @@ fn status_block(
                     ScrollArea::vertical()
                         .id_salt("net_log")
                         .max_height(140.0)
+                        .auto_shrink([false, true])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
                             for line in &log {
                                 let color = if line.starts_with("✔") {
                                     egui::Color32::from_rgb(0x4e, 0xc9, 0xb0)

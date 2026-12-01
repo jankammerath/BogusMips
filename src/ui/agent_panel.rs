@@ -1200,28 +1200,30 @@ fn prompt_box(
                 .hint_text("Ask about source code, resources, or traffic…");
             ui.add(edit);
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_send = !busy && !state.prompt.trim().is_empty();
-                let send_resp = ui.add_enabled(
-                    can_send,
-                    egui::Button::new(RichText::new("Ask").size(11.5).color(theme::TEXT_BRIGHT))
-                        .fill(if can_send { theme::BUTTON } else { theme::PILL }),
-                );
-                if (send_resp.clicked() || enter_pressed) && can_send {
-                    let text = std::mem::take(&mut state.prompt);
-                    action = Some(AgentPanelAction::SendPrompt(text));
-                }
-                let active = agent.config.active();
-                let model = active.effective_model();
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{} · {model}", active.display_name()))
-                                .size(10.5)
-                                .color(theme::TEXT_DIM),
-                        )
-                        .truncate(),
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_send = !busy && !state.prompt.trim().is_empty();
+                    let send_resp = ui.add_enabled(
+                        can_send,
+                        egui::Button::new(RichText::new("Ask").size(11.5).color(theme::TEXT_BRIGHT))
+                            .fill(if can_send { theme::BUTTON } else { theme::PILL }),
                     );
+                    if (send_resp.clicked() || enter_pressed) && can_send {
+                        let text = std::mem::take(&mut state.prompt);
+                        action = Some(AgentPanelAction::SendPrompt(text));
+                    }
+                    let active = agent.config.active();
+                    let model = active.effective_model();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{} · {model}", active.display_name()))
+                                    .size(10.5)
+                                    .color(theme::TEXT_DIM),
+                            )
+                            .truncate(),
+                        );
+                    });
                 });
             });
         });
