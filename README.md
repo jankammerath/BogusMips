@@ -77,9 +77,9 @@ The same file can be maintained by hand (the `BOGUSMIPS_IDENTITIES` environment 
 {
   "identities": [
     {
-      "hosts": ["ekap-app.vrs.de", "*.vrs.de"],
-      "cert": "/Users/me/identities/vrs-client.pem",
-      "key": "/Users/me/identities/vrs-client.key"
+      "hosts": ["ekap-app.example.com", "*.example.com"],
+      "cert": "/Users/me/identities/example-client.pem",
+      "key": "/Users/me/identities/example-client.key"
     }
   ]
 }
