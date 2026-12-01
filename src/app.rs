@@ -1170,6 +1170,8 @@ impl BogusMipsApp {
             self.run_export(node, kind);
         }
 
+        agent_panel::show_settings_modal(ctx, &mut self.agent, &mut self.agent_view);
+
         if let Some((title, error)) = self.error.clone() {
             let modal = egui::Modal::new(egui::Id::new("error_modal")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
@@ -1884,8 +1886,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = BogusMipsApp::with_context(&ctx, None);
         let mut cfg = AgentConfig::default();
-        cfg.provider = Provider::Claude;
-        cfg.settings_mut(Provider::Claude).api_key = "sk-ant-test".to_owned();
+        cfg.select_provider_kind(Provider::Claude).api_key = "sk-ant-test".to_owned();
         let transport = Arc::new(CannedTransport(Mutex::new(vec![
             (
                 200,
@@ -1947,6 +1948,107 @@ mod tests {
             app.ui(ctx)
         });
         assert_eq!(app.document.as_ref().unwrap().selected, Some(endpoint_node));
+    }
+
+    #[test]
+    fn agent_settings_adds_duplicate_provider_types_and_loads_api_models() {
+        use crate::agent::{AgentConfig, HttpTransport, Provider};
+        use std::sync::Mutex;
+
+        struct ModelsTransport(Mutex<Vec<(u16, String)>>);
+        impl HttpTransport for ModelsTransport {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+                _body: &str,
+            ) -> Result<(u16, String), String> {
+                Err("unused".to_owned())
+            }
+
+            fn get_json(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<(u16, String), String> {
+                Ok(self.0.lock().unwrap().remove(0))
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = BogusMipsApp::with_context(&ctx, None);
+        let cfg = AgentConfig::default();
+        let initial_custom_count = cfg
+            .providers
+            .iter()
+            .filter(|p| p.provider == Provider::Custom)
+            .count();
+        let transport = Arc::new(ModelsTransport(Mutex::new(vec![(
+            200,
+            r#"{"data":[{"id":"qwen3-coder:32b"},{"id":"llama4:scout"}]}"#.to_owned(),
+        )])));
+        app.agent = AgentController::with_transport(cfg, transport);
+        app.agent_view.show_settings = true;
+        app.agent_view.new_provider_kind = Provider::Custom;
+
+        // First frame measures and centers the modal; second frame renders it.
+        frame(&ctx, &mut app);
+
+        // Click "+ Add" in the settings modal to add a second Custom provider.
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (add_pos, _) = texts
+            .iter()
+            .find(|(_, t)| t == "+ Add")
+            .expect("+ Add button drawn");
+        let _ = ctx.run(input(click(*add_pos + egui::vec2(8.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+
+        let custom_count = app
+            .agent
+            .config
+            .providers
+            .iter()
+            .filter(|p| p.provider == Provider::Custom)
+            .count();
+        assert_eq!(custom_count, initial_custom_count + 1);
+        let added_id = app.agent.config.active().id.clone();
+
+        // Click "Load models" in the modal to fetch models from the API for the newly added provider.
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        assert!(texts.iter().any(|(_, t)| t == "AI Agent Settings"));
+        let (load_pos, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Load models")
+            .expect("Load models button drawn");
+        let _ = ctx.run(input(click(*load_pos + egui::vec2(8.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app
+            .agent
+            .models_for(&added_id)
+            .is_none_or(|m| m.loading || m.models.is_empty())
+            && Instant::now() < deadline
+        {
+            frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let loaded = app.agent.models_for(&added_id).expect("models cached");
+        assert_eq!(loaded.models, vec!["qwen3-coder:32b", "llama4:scout"]);
+        assert!(loaded.error.is_none());
+
+        // Clicking "Done" closes the settings modal.
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (done_pos, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Done")
+            .expect("Done button drawn");
+        let _ = ctx.run(input(click(*done_pos + egui::vec2(8.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+        assert!(!app.agent_view.show_settings);
     }
 
     fn node_named(package: &Package, label: &str) -> NodeId {

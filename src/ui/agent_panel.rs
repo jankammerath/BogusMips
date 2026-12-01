@@ -1,5 +1,7 @@
-//! Right-sidebar AI Agent panel: provider/model configuration (Grok, Gemini,
-//! Claude, OpenAI, Custom), conversation history, tool traces, and prompt box.
+//! Right-sidebar AI Agent panel: multi-provider configuration list (Grok,
+//! Gemini, Claude, OpenAI, Custom — including multiple entries of the same
+//! type), live API model loading, conversation history, tool traces, and
+//! prompt box.
 
 use eframe::egui::{
     self, Color32, CornerRadius, Key, Margin, RichText, ScrollArea, Sense, Stroke, vec2,
@@ -8,17 +10,30 @@ use eframe::egui::{
 use super::icons::{self, Icon};
 use super::markdown;
 use super::theme;
-use crate::agent::{AgentController, ChatMessage, Provider, Role, ToolTarget, ToolTrace};
+use crate::agent::{
+    AgentController, ChatMessage, Provider, ProviderSettings, Role, ToolTarget, ToolTrace,
+};
 use crate::package::NodeId;
 
 pub const PROMPT_INPUT_ID: &str = "agent_prompt_input";
 
 /// UI state for the AI Agent panel.
-#[derive(Default)]
 pub struct AgentPanelState {
     pub prompt: String,
     pub show_settings: bool,
     pub show_api_key: bool,
+    pub new_provider_kind: Provider,
+}
+
+impl Default for AgentPanelState {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            show_settings: false,
+            show_api_key: false,
+            new_provider_kind: Provider::Custom,
+        }
+    }
 }
 
 /// Actions emitted by the AI Agent panel back to the application.
@@ -52,13 +67,11 @@ pub fn show(
     // Top provider & model bar.
     provider_bar(ui, agent, state);
 
-    // Collapsible settings drawer (API key, endpoint, context toggles).
-    if state.show_settings {
+    // Hint banner when the active provider needs an API key.
+    if !agent.config.active().has_api_key() {
         ui.add_space(4.0);
-        settings_drawer(ui, agent, state);
-    } else if !agent.config.active().has_api_key(agent.config.provider) {
-        ui.add_space(4.0);
-        missing_key_banner(ui, agent.config.provider, state);
+        let active = agent.config.active().clone();
+        missing_key_banner(ui, &active, state);
     }
 
     // Active workspace context indicator.
@@ -104,12 +117,25 @@ pub fn show(
     action
 }
 
+fn provider_dropdown_label(entry: &ProviderSettings) -> String {
+    let name = entry.display_name();
+    if name.eq_ignore_ascii_case(entry.provider.short_label()) {
+        entry.provider.label().to_owned()
+    } else {
+        format!("{name} ({})", entry.provider.short_label())
+    }
+}
+
 fn provider_bar(
     ui: &mut egui::Ui,
     agent: &mut AgentController,
     state: &mut AgentPanelState,
 ) {
     let mut changed = false;
+    let mut refresh_models = false;
+    let mut ensure_models = false;
+    let egui_ctx = ui.ctx().clone();
+
     egui::Frame::NONE
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
@@ -117,41 +143,110 @@ fn provider_bar(
             let combo_w = ((total_w - 8.0) * 0.45).max(70.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let current_provider = agent.config.provider;
+                let active_label = agent.config.active().display_name().to_owned();
+                let entries: Vec<(String, String)> = agent
+                    .config
+                    .providers
+                    .iter()
+                    .map(|p| (p.id.clone(), provider_dropdown_label(p)))
+                    .collect();
+
                 egui::ComboBox::from_id_salt("agent_provider")
-                    .selected_text(current_provider.short_label())
+                    .selected_text(&active_label)
                     .width(combo_w)
                     .show_ui(ui, |ui| {
-                        for p in Provider::ALL {
+                        for (id, label) in &entries {
                             if ui
-                                .selectable_value(&mut agent.config.provider, p, p.label())
+                                .selectable_value(&mut agent.config.active_id, id.clone(), label)
                                 .changed()
                             {
                                 changed = true;
                             }
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_label(state.show_settings, "+ Add / manage providers…")
+                            .clicked()
+                        {
+                            state.show_settings = true;
                         }
                     });
 
-                let provider = agent.config.provider;
-                let presets = provider.preset_models();
+                let active_id = agent.config.active().id.clone();
+                let provider_kind = agent.config.active().provider;
+                let current_model = agent.config.active().effective_model().to_owned();
                 let model_w = (ui.available_width() - 4.0).max(60.0);
-                let current_model = agent.config.active().effective_model(provider).to_owned();
-                egui::ComboBox::from_id_salt(("agent_model_preset", provider.id()))
+
+                let fetched_state = agent.models_for(&active_id).cloned();
+                let presets = provider_kind.preset_models();
+
+                egui::ComboBox::from_id_salt(("agent_model_preset", &active_id))
                     .selected_text(&current_model)
                     .width(model_w)
                     .show_ui(ui, |ui| {
-                        for &preset in presets {
-                            if ui
-                                .selectable_value(
-                                    &mut agent.config.active_mut().model,
-                                    preset.to_owned(),
-                                    preset,
+                        ensure_models = true;
+
+                        let is_loading = fetched_state.as_ref().is_some_and(|s| s.loading);
+                        if is_loading {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(12.0));
+                                ui.label(
+                                    RichText::new("Loading models from API...")
+                                        .size(11.5)
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                        } else if ui
+                            .selectable_label(false, "Refresh models from API")
+                            .clicked()
+                        {
+                            refresh_models = true;
+                        }
+
+                        if let Some(err) = fetched_state.as_ref().and_then(|s| s.error.as_deref()) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err)
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(0xe8, 0xc5, 0x6b)),
                                 )
-                                .changed()
-                            {
-                                changed = true;
+                                .wrap(),
+                            );
+                        }
+                        ui.separator();
+
+                        let api_models = fetched_state
+                            .as_ref()
+                            .map(|s| s.models.as_slice())
+                            .unwrap_or(&[]);
+                        if !api_models.is_empty() {
+                            for model in api_models {
+                                if ui
+                                    .selectable_value(
+                                        &mut agent.config.active_mut().model,
+                                        model.clone(),
+                                        model,
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            for &preset in presets {
+                                if ui
+                                    .selectable_value(
+                                        &mut agent.config.active_mut().model,
+                                        preset.to_owned(),
+                                        preset,
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
                             }
                         }
+
                         ui.separator();
                         if ui
                             .selectable_label(state.show_settings, "Custom model / API key…")
@@ -162,12 +257,23 @@ fn provider_bar(
                     });
             });
         });
+
+    let active_id = agent.config.active().id.clone();
+    if refresh_models {
+        agent.fetch_models_for(&active_id, &egui_ctx);
+    } else if ensure_models {
+        agent.ensure_models_loaded(&active_id, &egui_ctx);
+    }
     if changed {
         let _ = agent.config.save();
     }
 }
 
-fn missing_key_banner(ui: &mut egui::Ui, provider: Provider, state: &mut AgentPanelState) {
+fn missing_key_banner(
+    ui: &mut egui::Ui,
+    active: &ProviderSettings,
+    state: &mut AgentPanelState,
+) {
     egui::Frame::NONE
         .fill(Color32::from_rgb(0x33, 0x2b, 0x1a))
         .stroke(Stroke::new(1.0, Color32::from_rgb(0x66, 0x52, 0x22)))
@@ -176,12 +282,12 @@ fn missing_key_banner(ui: &mut egui::Ui, provider: Provider, state: &mut AgentPa
         .outer_margin(Margin::symmetric(8, 0))
         .show(ui, |ui| {
             ui.set_max_width(ui.available_width());
-            let env_vars = provider.env_vars().join(" / ");
+            let env_vars = active.provider.env_vars().join(" / ");
             let resp = ui.add(
                 egui::Label::new(
                     RichText::new(format!(
                         "⚙ Click to configure {} API key (or set {env_vars})",
-                        provider.short_label()
+                        active.display_name()
                     ))
                     .size(11.5)
                     .color(Color32::from_rgb(0xe8, 0xc5, 0x6b)),
@@ -195,122 +301,580 @@ fn missing_key_banner(ui: &mut egui::Ui, provider: Provider, state: &mut AgentPa
         });
 }
 
-fn settings_drawer(
-    ui: &mut egui::Ui,
+/// Renders the AI Agent settings modal sheet when `state.show_settings` is true.
+pub fn show_settings_modal(
+    ctx: &egui::Context,
     agent: &mut AgentController,
     state: &mut AgentPanelState,
 ) {
+    if !state.show_settings {
+        return;
+    }
+
     let mut changed = false;
-    let provider = agent.config.provider;
-    egui::Frame::NONE
-        .fill(theme::EDITOR)
-        .stroke(Stroke::new(1.0, theme::SEPARATOR))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 8))
-        .outer_margin(Margin::symmetric(8, 0))
-        .show(ui, |ui| {
-            ui.set_max_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{} CONFIGURATION", provider.short_label().to_uppercase()))
-                        .size(11.0)
+    let mut fetch_now = false;
+    let mut remove_id: Option<String> = None;
+    let mut add_kind: Option<Provider> = None;
+    let mut close_clicked = false;
+
+    let screen = ctx.screen_rect();
+    let modal_w = (screen.width() - 80.0).clamp(520.0, 720.0);
+    let body_h = (screen.height() - 180.0).clamp(320.0, 440.0);
+    let left_w = 215.0_f32;
+    let right_w = (modal_w - left_w - 36.0).max(260.0);
+
+    let frame = egui::Frame::NONE
+        .fill(theme::SIDEBAR)
+        .stroke(Stroke::new(1.0_f32, theme::CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(150),
+        });
+
+    let modal = egui::Modal::new(egui::Id::new("agent_settings_modal"))
+        .backdrop_color(Color32::from_black_alpha(140))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+
+            // Modal header.
+            egui::Frame::NONE
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 12,
+                    top: 14,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("AI Agent Settings")
+                                    .size(15.0)
+                                    .family(theme::bold_family())
+                                    .color(theme::TEXT_BRIGHT),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Manage AI providers, API keys, endpoints, and available models",
+                                )
+                                .size(11.5)
+                                .color(theme::TEXT_DIM),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::button(ui, Icon::Close, 22.0, "Close (Esc)").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0_f32, theme::SEPARATOR),
+            );
+
+            // Two-column main content.
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                // Left column: provider list + add provider bar.
+                let (left_rect, _) =
+                    ui.allocate_exact_size(vec2(left_w, body_h), Sense::hover());
+                ui.painter().rect_filled(left_rect, 0.0, theme::EDITOR);
+                ui.painter().vline(
+                    left_rect.right(),
+                    left_rect.y_range(),
+                    Stroke::new(1.0_f32, theme::SEPARATOR),
+                );
+
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect.shrink2(vec2(10.0, 10.0)))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                left_ui.label(
+                    RichText::new("PROVIDERS")
+                        .size(10.5)
                         .family(theme::bold_family())
                         .color(theme::TEXT_DIM),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Close, 18.0, "Close settings").clicked() {
-                        state.show_settings = false;
-                    }
-                });
-            });
-            ui.add_space(4.0);
+                left_ui.add_space(4.0);
 
-            // API Key input.
-            let env_detected = provider.env_api_key();
-            let key_label = match &env_detected {
-                Some((var, _)) if agent.config.active().api_key.trim().is_empty() => {
-                    format!("API Key (using ${var})")
-                }
-                _ => "API Key".to_owned(),
-            };
-            ui.label(RichText::new(key_label).size(11.5).color(theme::TEXT_DIM));
-            ui.horizontal(|ui| {
-                let btn_w = 42.0;
-                let edit_w = (ui.available_width() - btn_w - 6.0).max(60.0);
-                let hint = provider
-                    .env_vars()
-                    .first()
-                    .copied()
-                    .unwrap_or("API key");
-                changed |= ui
-                    .add_sized(
-                        vec2(edit_w, 22.0),
-                        egui::TextEdit::singleline(&mut agent.config.active_mut().api_key)
-                            .password(!state.show_api_key)
-                            .hint_text(hint),
-                    )
-                    .changed();
-                let toggle_label = if state.show_api_key { "Hide" } else { "Show" };
-                if ui
-                    .add_sized(vec2(btn_w, 22.0), egui::Button::new(RichText::new(toggle_label).size(11.0)))
-                    .clicked()
-                {
-                    state.show_api_key = !state.show_api_key;
-                }
-            });
-            ui.add_space(4.0);
+                let add_footer_h = 56.0_f32;
+                let list_h = (left_ui.available_height() - add_footer_h).max(80.0);
 
-            // Custom Model ID input.
-            ui.label(RichText::new("Model").size(11.5).color(theme::TEXT_DIM));
-            changed |= ui
-                .add_sized(
-                    vec2(ui.available_width(), 22.0),
-                    egui::TextEdit::singleline(&mut agent.config.active_mut().model)
-                        .hint_text(provider.default_model()),
-                )
-                .changed();
-            ui.add_space(4.0);
+                let can_delete = agent.config.providers.len() > 1;
+                let active_id = agent.config.active().id.clone();
+                let list_items: Vec<(String, String, String)> = agent
+                    .config
+                    .providers
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.id.clone(),
+                            p.display_name().to_owned(),
+                            format!("{} · {}", p.provider.short_label(), p.effective_model()),
+                        )
+                    })
+                    .collect();
 
-            // Endpoint URL input.
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Endpoint URL").size(11.5).color(theme::TEXT_DIM));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if agent.config.active().endpoint != provider.default_endpoint()
-                        && ui
-                            .add(egui::Button::new(RichText::new("Reset").size(10.5)))
-                            .clicked()
+                ScrollArea::vertical()
+                    .id_salt("agent_modal_providers_scroll")
+                    .max_height(list_h)
+                    .min_scrolled_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(&mut left_ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let item_w = ui.available_width();
+                        for (id, name, subtitle) in &list_items {
+                            let selected = *id == active_id;
+                            let (row_rect, row_resp) =
+                                ui.allocate_exact_size(vec2(item_w, 38.0), Sense::click());
+                            let fill = if selected {
+                                theme::PILL
+                            } else if row_resp.hovered() {
+                                theme::LIST_HOVER
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::same(5), fill);
+                            if selected {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        row_rect.min + vec2(0.0, 6.0),
+                                        vec2(3.0, row_rect.height() - 12.0),
+                                    ),
+                                    CornerRadius::same(2),
+                                    theme::ACCENT,
+                                );
+                            }
+
+                            let text_right = if can_delete {
+                                row_rect.right() - 24.0
+                            } else {
+                                row_rect.right() - 8.0
+                            };
+                            let text_clip = egui::Rect::from_min_max(
+                                row_rect.min + vec2(10.0, 4.0),
+                                egui::pos2(text_right.max(row_rect.left() + 20.0), row_rect.bottom() - 4.0),
+                            );
+                            let clip_painter = ui.painter_at(text_clip);
+                            clip_painter.text(
+                                egui::pos2(text_clip.left(), row_rect.top() + 12.0),
+                                egui::Align2::LEFT_CENTER,
+                                name,
+                                egui::FontId::proportional(12.5),
+                                if selected {
+                                    theme::TEXT_BRIGHT
+                                } else {
+                                    theme::TEXT
+                                },
+                            );
+                            clip_painter.text(
+                                egui::pos2(text_clip.left(), row_rect.top() + 27.0),
+                                egui::Align2::LEFT_CENTER,
+                                subtitle,
+                                egui::FontId::proportional(10.5),
+                                theme::TEXT_DIM,
+                            );
+
+                            let mut delete_clicked = false;
+                            if can_delete {
+                                let del_rect = egui::Rect::from_center_size(
+                                    egui::pos2(row_rect.right() - 13.0, row_rect.center().y),
+                                    vec2(18.0, 18.0),
+                                );
+                                let mut del_ui =
+                                    ui.new_child(egui::UiBuilder::new().max_rect(del_rect));
+                                if icons::button(&mut del_ui, Icon::Close, 16.0, "Remove provider")
+                                    .clicked()
+                                {
+                                    delete_clicked = true;
+                                    remove_id = Some(id.clone());
+                                }
+                            }
+
+                            if row_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                                && !delete_clicked
+                                && !selected
+                            {
+                                agent.config.active_id = id.clone();
+                                changed = true;
+                            }
+                        }
+                    });
+
+                left_ui.add_space(6.0);
+                left_ui.separator();
+                left_ui.add_space(4.0);
+                left_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let combo_w = (ui.available_width() - 66.0).max(70.0);
+                    egui::ComboBox::from_id_salt("agent_new_provider_kind")
+                        .selected_text(state.new_provider_kind.short_label())
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for p in Provider::ALL {
+                                ui.selectable_value(&mut state.new_provider_kind, p, p.label());
+                            }
+                        });
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+ Add")
+                                    .size(11.5)
+                                    .color(theme::TEXT_BRIGHT),
+                            )
+                            .fill(theme::BUTTON),
+                        )
+                        .clicked()
                     {
-                        agent.config.active_mut().endpoint = provider.default_endpoint().to_owned();
-                        changed = true;
+                        add_kind = Some(state.new_provider_kind);
                     }
                 });
-            });
-            changed |= ui
-                .add_sized(
-                    vec2(ui.available_width(), 22.0),
-                    egui::TextEdit::singleline(&mut agent.config.active_mut().endpoint)
-                        .hint_text(provider.default_endpoint()),
-                )
-                .changed();
-            ui.add_space(6.0);
 
-            // Context toggles.
-            ui.label(RichText::new("Context & Tools").size(11.5).color(theme::TEXT_DIM));
-            ui.horizontal_wrapped(|ui| {
-                changed |= ui
-                    .checkbox(&mut agent.config.include_source, "Source code")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut agent.config.include_resources, "Resources")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut agent.config.include_network, "Network traffic")
-                    .changed();
+                // Right column: selected provider form + context toggles.
+                let (right_rect, _) =
+                    ui.allocate_exact_size(vec2(modal_w - left_w, body_h), Sense::hover());
+                let mut right_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(right_rect.shrink2(vec2(18.0, 14.0)))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+
+                ScrollArea::vertical()
+                    .id_salt("agent_modal_detail_scroll")
+                    .auto_shrink([false, false])
+                    .show(&mut right_ui, |ui| {
+                        ui.set_width(right_w);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+
+                        let active_id = agent.config.active().id.clone();
+                        let current_kind = agent.config.active().provider;
+
+                        // Row 1: Name + Provider Type side by side.
+                        let half_gap = 10.0_f32;
+                        let name_w = ((right_w - half_gap) * 0.52).max(110.0);
+                        let type_w = (right_w - name_w - half_gap).max(110.0);
+                        let mut chosen_kind = current_kind;
+
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = half_gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(name_w);
+                                ui.label(RichText::new("Name").size(11.5).color(theme::TEXT_DIM));
+                                changed |= ui
+                                    .add_sized(
+                                        vec2(name_w, 24.0),
+                                        egui::TextEdit::singleline(
+                                            &mut agent.config.active_mut().name,
+                                        )
+                                        .hint_text(current_kind.short_label()),
+                                    )
+                                    .changed();
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(type_w);
+                                ui.label(
+                                    RichText::new("Provider Type")
+                                        .size(11.5)
+                                        .color(theme::TEXT_DIM),
+                                );
+                                egui::ComboBox::from_id_salt((
+                                    "agent_edit_provider_kind",
+                                    &active_id,
+                                ))
+                                .selected_text(current_kind.label())
+                                .width(type_w)
+                                .show_ui(ui, |ui| {
+                                    for p in Provider::ALL {
+                                        ui.selectable_value(&mut chosen_kind, p, p.label());
+                                    }
+                                });
+                            });
+                        });
+
+                        if chosen_kind != current_kind {
+                            let slot = agent.config.active_mut();
+                            if slot.endpoint.trim().is_empty()
+                                || slot.endpoint.trim() == current_kind.default_endpoint()
+                            {
+                                slot.endpoint = chosen_kind.default_endpoint().to_owned();
+                            }
+                            if slot.model.trim().is_empty()
+                                || slot.model.trim() == current_kind.default_model()
+                            {
+                                slot.model = chosen_kind.default_model().to_owned();
+                            }
+                            slot.provider = chosen_kind;
+                            agent.invalidate_models(&active_id);
+                            changed = true;
+                        }
+
+                        let provider = agent.config.active().provider;
+                        ui.add_space(2.0);
+
+                        // API Key row.
+                        let env_detected = provider.env_api_key();
+                        let key_label = match &env_detected {
+                            Some((var, _)) if agent.config.active().api_key.trim().is_empty() => {
+                                format!("API Key (using ${var})")
+                            }
+                            _ => "API Key".to_owned(),
+                        };
+                        ui.label(RichText::new(key_label).size(11.5).color(theme::TEXT_DIM));
+                        ui.horizontal(|ui| {
+                            let btn_w = 50.0_f32;
+                            let edit_w = (right_w - btn_w - 8.0).max(120.0);
+                            let hint = provider.env_vars().first().copied().unwrap_or("API key");
+                            changed |= ui
+                                .add_sized(
+                                    vec2(edit_w, 24.0),
+                                    egui::TextEdit::singleline(
+                                        &mut agent.config.active_mut().api_key,
+                                    )
+                                    .password(!state.show_api_key)
+                                    .hint_text(hint),
+                                )
+                                .changed();
+                            let toggle_label = if state.show_api_key { "Hide" } else { "Show" };
+                            if ui
+                                .add_sized(
+                                    vec2(btn_w, 24.0),
+                                    egui::Button::new(RichText::new(toggle_label).size(11.5)),
+                                )
+                                .clicked()
+                            {
+                                state.show_api_key = !state.show_api_key;
+                            }
+                        });
+                        ui.add_space(2.0);
+
+                        // Endpoint URL row.
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Endpoint URL")
+                                    .size(11.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if agent.config.active().endpoint != provider.default_endpoint()
+                                        && ui
+                                            .add(egui::Button::new(
+                                                RichText::new("Reset default").size(10.5),
+                                            ))
+                                            .clicked()
+                                    {
+                                        agent.config.active_mut().endpoint =
+                                            provider.default_endpoint().to_owned();
+                                        agent.invalidate_models(&active_id);
+                                        changed = true;
+                                    }
+                                },
+                            );
+                        });
+                        changed |= ui
+                            .add_sized(
+                                vec2(right_w, 24.0),
+                                egui::TextEdit::singleline(&mut agent.config.active_mut().endpoint)
+                                    .hint_text(provider.default_endpoint()),
+                            )
+                            .changed();
+                        ui.add_space(2.0);
+
+                        // Model input + Load models button + available models picker.
+                        let model_state = agent.models_for(&active_id).cloned();
+                        let is_loading = model_state.as_ref().is_some_and(|s| s.loading);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Model").size(11.5).color(theme::TEXT_DIM));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if is_loading {
+                                        ui.horizontal(|ui| {
+                                            ui.add(egui::Spinner::new().size(12.0));
+                                            ui.label(
+                                                RichText::new("Loading...")
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_DIM),
+                                            );
+                                        });
+                                    } else if ui
+                                        .add(egui::Button::new(
+                                            RichText::new("Load models").size(11.0),
+                                        ))
+                                        .on_hover_text(
+                                            "Fetch available models from the provider API",
+                                        )
+                                        .clicked()
+                                    {
+                                        fetch_now = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        changed |= ui
+                            .add_sized(
+                                vec2(right_w, 24.0),
+                                egui::TextEdit::singleline(&mut agent.config.active_mut().model)
+                                    .hint_text(provider.default_model()),
+                            )
+                            .changed();
+
+                        if let Some(ms) = &model_state {
+                            if let Some(err) = &ms.error {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(0x33, 0x2b, 0x1a))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgb(0x66, 0x52, 0x22),
+                                    ))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(right_w - 16.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(0xe8, 0xc5, 0x6b)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            } else if !ms.models.is_empty() {
+                                let current_model =
+                                    agent.config.active().effective_model().to_owned();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("API models ({}):", ms.models.len()))
+                                            .size(11.0)
+                                            .color(theme::TEXT_DIM),
+                                    );
+                                    let picker_w = (ui.available_width() - 4.0).max(120.0);
+                                    egui::ComboBox::from_id_salt((
+                                        "agent_modal_api_models",
+                                        &active_id,
+                                    ))
+                                    .selected_text(&current_model)
+                                    .width(picker_w)
+                                    .show_ui(ui, |ui| {
+                                        for m in &ms.models {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut agent.config.active_mut().model,
+                                                    m.clone(),
+                                                    m,
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Context & Tools toggles.
+                        ui.label(
+                            RichText::new("CONTEXT & TOOLS")
+                                .size(10.5)
+                                .family(theme::bold_family())
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            changed |= ui
+                                .checkbox(&mut agent.config.include_source, "Source code")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut agent.config.include_resources, "Resources")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut agent.config.include_network, "Network traffic")
+                                .changed();
+                        });
+                    });
             });
+
+            // Footer bar.
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0_f32, theme::SEPARATOR),
+            );
+            egui::Frame::NONE
+                .inner_margin(Margin {
+                    left: 16,
+                    right: 14,
+                    top: 10,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Changes are saved automatically.")
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_sized(
+                                    vec2(72.0, 26.0),
+                                    egui::Button::new(
+                                        RichText::new("Done")
+                                            .size(12.0)
+                                            .color(theme::TEXT_BRIGHT),
+                                    )
+                                    .fill(theme::BUTTON),
+                                )
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                });
         });
 
+    if let Some(id) = remove_id {
+        if agent.config.remove_provider(&id) {
+            agent.invalidate_models(&id);
+            changed = true;
+        }
+    }
+    if let Some(kind) = add_kind {
+        agent.config.add_provider(kind, None);
+        changed = true;
+    }
+    if fetch_now {
+        let active_id = agent.config.active().id.clone();
+        agent.fetch_models_for(&active_id, ctx);
+    }
     if changed {
         let _ = agent.config.save();
+    }
+    if close_clicked || modal.should_close() {
+        state.show_settings = false;
     }
 }
 
@@ -462,12 +1026,10 @@ fn empty_welcome(ui: &mut egui::Ui, has_package: bool) -> Option<String> {
             ),
         ]
     } else {
-        &[
-            (
-                "What can you analyze?",
-                "What kinds of Android reverse-engineering, resource inspection, and network traffic analyses can you help me perform?",
-            ),
-        ]
+        &[(
+            "What can you analyze?",
+            "What kinds of Android reverse-engineering, resource inspection, and network traffic analyses can you help me perform?",
+        )]
     };
 
     for &(label, full_prompt) in prompts {
@@ -506,9 +1068,13 @@ fn render_message(
         }
         Role::Assistant => {
             ui.horizontal(|ui| {
-                let badge = match (msg.provider, msg.model.as_deref()) {
-                    (Some(p), Some(m)) => format!("{} · {m}", p.short_label()),
-                    (Some(p), None) => p.short_label().to_owned(),
+                let provider_label = msg
+                    .provider_name
+                    .as_deref()
+                    .or_else(|| msg.provider.map(Provider::short_label));
+                let badge = match (provider_label, msg.model.as_deref()) {
+                    (Some(p), Some(m)) => format!("{p} · {m}"),
+                    (Some(p), None) => p.to_owned(),
                     _ => "Agent".to_owned(),
                 };
                 ui.label(
@@ -627,11 +1193,11 @@ fn prompt_box(
             ui.add(edit);
 
             ui.horizontal(|ui| {
-                let provider = agent.config.provider;
-                let model = agent.config.active().effective_model(provider);
+                let active = agent.config.active();
+                let model = active.effective_model();
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{} · {model}", provider.short_label()))
+                        RichText::new(format!("{} · {model}", active.display_name()))
                             .size(10.5)
                             .color(theme::TEXT_DIM),
                     )
@@ -641,7 +1207,7 @@ fn prompt_box(
                     let can_send = !busy && !state.prompt.trim().is_empty();
                     let send_resp = ui.add_enabled(
                         can_send,
-                        egui::Button::new(RichText::new("Ask ⏎").size(11.5).color(theme::TEXT_BRIGHT))
+                        egui::Button::new(RichText::new("Ask").size(11.5).color(theme::TEXT_BRIGHT))
                             .fill(if can_send { theme::BUTTON } else { theme::PILL }),
                     );
                     if (send_resp.clicked() || enter_pressed) && can_send {
