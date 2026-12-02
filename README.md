@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Windows-x64%20%7C%20ARM64%20(MSI%20%2F%20ZIP)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download BogusMips for Windows (x64 & ARM64 MSI/ZIP)" height="40"></a>
 
 <a href="https://github.com/jankammerath/BogusMips/releases/latest">
-  <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64%20(DEB%20%2F%20RPM)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Download BogusMips for Linux (x86_64 & ARM64 DEB/RPM)" height="40"></a>
+  <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64%20(DEB%20%2F%20RPM)-FCC624?style=for-the-badge&logo=linux&logoColor=white" alt="Download BogusMips for Linux (x86_64 & ARM64 DEB/RPM)" height="40"></a>
 
 [![GitHub Sponsor](https://img.shields.io/badge/sponsor-30363D?style=flat&logo=GitHub-Sponsors&logoColor=ea4aaa)](https://github.com/sponsors/jankammerath)
 
