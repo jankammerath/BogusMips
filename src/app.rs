@@ -218,6 +218,8 @@ impl BogusMipsApp {
             MenuAction::Settings => {
                 self.certificates.open = true;
                 self.certificates.error = None;
+                self.agent_view.show_settings = true;
+                self.agent_view.settings_tab = agent_panel::SettingsTab::Certificates;
             }
         }
     }
@@ -1285,9 +1287,19 @@ impl BogusMipsApp {
             self.run_export(node, kind);
         }
 
-        agent_panel::show_settings_modal(ctx, &mut self.agent, &mut self.agent_view);
+        // Unified Settings modal (AI models + imported client certificates).
+        let views = self.identities.views();
+        if let Some(action) = agent_panel::show_settings_modal(
+            ctx,
+            &mut self.agent,
+            &mut self.agent_view,
+            &mut self.certificates,
+            &views,
+        ) {
+            self.apply_certificate_action(action);
+        }
 
-        // Client certificates: import dialog and settings window.
+        // Client certificates: import dialog.
         let import_action = self
             .certificates
             .import
@@ -1302,10 +1314,6 @@ impl BogusMipsApp {
             self.certificates.import = None;
         }
         if let Some(action) = import_action {
-            self.apply_certificate_action(action);
-        }
-        let views = self.identities.views();
-        if let Some(action) = certificates::show_settings(ctx, &mut self.certificates, &views) {
             self.apply_certificate_action(action);
         }
 

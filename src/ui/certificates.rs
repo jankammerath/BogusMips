@@ -478,6 +478,46 @@ pub fn show_import(ctx: &egui::Context, dialog: &mut ImportDialog) -> Option<Cer
     action
 }
 
+/// Renders the imported client certificates list, error banner, and storage path
+/// inside the unified Settings modal.
+pub fn show_certificates_tab(
+    ui: &mut egui::Ui,
+    state: &mut CertificatesState,
+    views: &[IdentityView],
+    body_h: f32,
+) -> Option<CertificateAction> {
+    let mut action = None;
+    egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 18,
+            top: 14,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height((body_h - 26.0).max(160.0));
+            action = certificate_list(ui, views, (body_h - 46.0).max(120.0));
+            if state.error.is_some() {
+                ui.add_space(6.0);
+                error_label(ui, &state.error);
+            }
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Stored in {}",
+                        crate::net::identity::IdentityStore::config_path().display()
+                    ))
+                    .size(10.5)
+                    .color(theme::TEXT_DIM),
+                )
+                .wrap(),
+            );
+        });
+    action
+}
+
 /// The settings window with the "Client certificates" section.
 pub fn show_settings(
     ctx: &egui::Context,

@@ -104,11 +104,14 @@ pub fn show_right_panel(
                     ui,
                     Icon::Settings,
                     22.0,
-                    "Configure AI provider (Grok, Gemini, Claude, OpenAI…)",
+                    "Settings (AI models & client certificates)",
                 )
                 .clicked()
                 {
                     agent_state.show_settings = !agent_state.show_settings;
+                    if agent_state.show_settings {
+                        agent_state.settings_tab = super::agent_panel::SettingsTab::AiModels;
+                    }
                 }
             }
         });

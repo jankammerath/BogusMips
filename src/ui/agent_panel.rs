@@ -7,20 +7,31 @@ use eframe::egui::{
     self, Color32, CornerRadius, Key, Margin, RichText, ScrollArea, Sense, Stroke, vec2,
 };
 
+use super::certificates::{self, CertificateAction, CertificatesState};
 use super::icons::{self, Icon};
 use super::markdown;
 use super::theme;
 use crate::agent::{
     AgentController, ChatMessage, Provider, ProviderSettings, Role, ToolTarget, ToolTrace,
 };
+use crate::net::identity::IdentityView;
 use crate::package::NodeId;
 
 pub const PROMPT_INPUT_ID: &str = "agent_prompt_input";
+
+/// Active section tab inside the unified Settings modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    AiModels,
+    Certificates,
+}
 
 /// UI state for the AI Agent panel.
 pub struct AgentPanelState {
     pub prompt: String,
     pub show_settings: bool,
+    pub settings_tab: SettingsTab,
     pub show_api_key: bool,
     pub new_provider_kind: Provider,
 }
@@ -30,6 +41,7 @@ impl Default for AgentPanelState {
         Self {
             prompt: String::new(),
             show_settings: false,
+            settings_tab: SettingsTab::AiModels,
             show_api_key: false,
             new_provider_kind: Provider::Custom,
         }
@@ -307,25 +319,59 @@ fn missing_key_banner(
         });
 }
 
-/// Renders the AI Agent settings modal sheet when `state.show_settings` is true.
+fn settings_tab_pill(ui: &mut egui::Ui, active: bool, label: &str) -> bool {
+    let font = egui::FontId::proportional(12.0);
+    let text_color = if active {
+        theme::TEXT_BRIGHT
+    } else {
+        theme::TEXT_DIM
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let (pill, response) =
+        ui.allocate_exact_size(galley.size() + vec2(16.0, 8.0), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(5), theme::PILL);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(5), theme::LIST_HOVER);
+    }
+    ui.painter()
+        .galley(pill.center() - galley.size() / 2.0, galley, text_color);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+/// Renders the unified Settings modal sheet (AI Models & Client Certificates)
+/// when `state.show_settings` or `certs_state.open` is true.
 pub fn show_settings_modal(
     ctx: &egui::Context,
     agent: &mut AgentController,
     state: &mut AgentPanelState,
-) {
-    if !state.show_settings {
-        return;
+    certs_state: &mut CertificatesState,
+    cert_views: &[IdentityView],
+) -> Option<CertificateAction> {
+    if !state.show_settings && !certs_state.open {
+        return None;
+    }
+    if certs_state.open && !state.show_settings {
+        state.show_settings = true;
+        state.settings_tab = SettingsTab::Certificates;
     }
 
     let mut changed = false;
     let mut fetch_now = false;
     let mut remove_id: Option<String> = None;
     let mut add_kind: Option<Provider> = None;
+    let mut cert_action: Option<CertificateAction> = None;
     let mut close_clicked = false;
 
     let screen = ctx.screen_rect();
     let modal_w = (screen.width() - 80.0).clamp(520.0, 720.0);
-    let body_h = (screen.height() - 180.0).clamp(320.0, 440.0);
+    let body_h = (screen.height() - 210.0).clamp(320.0, 440.0);
     let left_w = 215.0_f32;
     let right_w = (modal_w - left_w - 36.0).max(260.0);
 
@@ -347,7 +393,7 @@ pub fn show_settings_modal(
             ui.set_width(modal_w);
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
 
-            // Modal header.
+            // Modal header + section tabs.
             egui::Frame::NONE
                 .inner_margin(Margin {
                     left: 18,
@@ -359,18 +405,28 @@ pub fn show_settings_modal(
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
+                            let title = match state.settings_tab {
+                                SettingsTab::AiModels => "AI Agent Settings",
+                                SettingsTab::Certificates => "Client Certificates",
+                            };
+                            let subtitle = match state.settings_tab {
+                                SettingsTab::AiModels => {
+                                    "Manage AI providers, API keys, endpoints, and available models"
+                                }
+                                SettingsTab::Certificates => {
+                                    "Client certificates the proxy presents to origins that require mutual TLS"
+                                }
+                            };
                             ui.label(
-                                RichText::new("AI Agent Settings")
+                                RichText::new(title)
                                     .size(15.0)
                                     .family(theme::bold_family())
                                     .color(theme::TEXT_BRIGHT),
                             );
                             ui.label(
-                                RichText::new(
-                                    "Manage AI providers, API keys, endpoints, and available models",
-                                )
-                                .size(11.5)
-                                .color(theme::TEXT_DIM),
+                                RichText::new(subtitle)
+                                    .size(11.5)
+                                    .color(theme::TEXT_DIM),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -378,6 +434,29 @@ pub fn show_settings_modal(
                                 close_clicked = true;
                             }
                         });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if settings_tab_pill(
+                            ui,
+                            state.settings_tab == SettingsTab::AiModels,
+                            "AI Models",
+                        ) {
+                            state.settings_tab = SettingsTab::AiModels;
+                        }
+                        let cert_label = if cert_views.is_empty() {
+                            "Client Certificates".to_owned()
+                        } else {
+                            format!("Client Certificates ({})", cert_views.len())
+                        };
+                        if settings_tab_pill(
+                            ui,
+                            state.settings_tab == SettingsTab::Certificates,
+                            &cert_label,
+                        ) {
+                            state.settings_tab = SettingsTab::Certificates;
+                        }
                     });
                 });
 
@@ -387,6 +466,12 @@ pub fn show_settings_modal(
                 Stroke::new(1.0_f32, theme::SEPARATOR),
             );
 
+            match state.settings_tab {
+                SettingsTab::Certificates => {
+                    cert_action =
+                        certificates::show_certificates_tab(ui, certs_state, cert_views, body_h);
+                }
+                SettingsTab::AiModels => {
             // Two-column main content.
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -824,6 +909,8 @@ pub fn show_settings_modal(
                         });
                     });
             });
+                }
+            }
 
             // Footer bar.
             ui.painter().hline(
@@ -885,7 +972,9 @@ pub fn show_settings_modal(
     }
     if close_clicked || modal.should_close() {
         state.show_settings = false;
+        certs_state.open = false;
     }
+    cert_action
 }
 
 fn context_bar(
