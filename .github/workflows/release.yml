@@ -1,0 +1,290 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version label (defaults to Cargo.toml version + short SHA)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      msi_version: ${{ steps.meta.outputs.msi_version }}
+      artifact_label: ${{ steps.meta.outputs.artifact_label }}
+      is_tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+            ARTIFACT_LABEL="${GITHUB_REF_NAME}"
+            IS_TAG="true"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            RAW_VER="${{ inputs.version }}"
+            RAW_VER="${RAW_VER#v}"
+            ARTIFACT_LABEL="${{ inputs.version }}"
+            IS_TAG="false"
+          else
+            RAW_VER="${CARGO_VER}"
+            ARTIFACT_LABEL="${CARGO_VER}-${SHORT_SHA}"
+            IS_TAG="false"
+          fi
+
+          # Windows MSI ProductVersion requires numeric Major.Minor.Build[.Revision].
+          MSI_VER="$(echo "${RAW_VER}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo "${CARGO_VER}")"
+
+          echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "msi_version=${MSI_VER}.0" >> "$GITHUB_OUTPUT"
+          echo "artifact_label=${ARTIFACT_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: macOS Universal (DMG)
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS Universal DMG
+        env:
+          GITHASH: ${{ needs.prepare.outputs.artifact_label }}
+        run: |
+          chmod +x package.sh
+          ./package.sh --macos-only
+          mkdir -p dist
+          mv "BogusMips-macOS-${GITHASH}.dmg" dist/
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows ${{ matrix.arch_label }} (MSI + ZIP)
+    needs: prepare
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_label: x64
+            target: x86_64-pc-windows-msvc
+            msvc_arch: amd64
+            wix_arch: x64
+          - arch_label: Arm64
+            target: aarch64-pc-windows-msvc
+            msvc_arch: amd64_arm64
+            wix_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Add LLVM to PATH (required by ring on Windows Arm64)
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package ZIP
+        shell: pwsh
+        run: |
+          $label = "${{ needs.prepare.outputs.artifact_label }}"
+          $arch = "${{ matrix.arch_label }}"
+          $stage = "stage-zip-$arch"
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/bogusmips.exe" "$stage/BogusMips.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/BogusMips-Windows-$arch-$label.zip" -Force
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Package MSI
+        shell: pwsh
+        run: |
+          $label = "${{ needs.prepare.outputs.artifact_label }}"
+          $arch = "${{ matrix.arch_label }}"
+          $msiVersion = "${{ needs.prepare.outputs.msi_version }}"
+          wix build packaging/windows/BogusMips.wxs `
+            -arch ${{ matrix.wix_arch }} `
+            -d ProductVersion=$msiVersion `
+            -d BinaryPath="target\${{ matrix.target }}\release\bogusmips.exe" `
+            -o "dist\BogusMips-Windows-$arch-$label.msi"
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch_label }}
+          path: |
+            dist/*.zip
+            dist/*.msi
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux ${{ matrix.rpm_arch }} (DEB + RPM)
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            nfpm_arch: amd64
+            nfpm_dl_arch: x86_64
+            deb_arch: amd64
+            rpm_arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            nfpm_arch: arm64
+            nfpm_dl_arch: arm64
+            deb_arch: arm64
+            rpm_arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev
+
+      - name: Install nfpm
+        run: |
+          NFPM_VERSION="2.41.1"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${{ matrix.nfpm_dl_arch }}.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.target }}
+
+      - name: Build release binary
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          strip "target/${{ matrix.target }}/release/bogusmips"
+
+      - name: Package DEB and RPM
+        env:
+          NFPM_ARCH: ${{ matrix.nfpm_arch }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          BINARY_PATH: target/${{ matrix.target }}/release/bogusmips
+        run: |
+          mkdir -p dist
+          LABEL="${{ needs.prepare.outputs.artifact_label }}"
+          nfpm package \
+            -f packaging/linux/nfpm.yaml \
+            -p deb \
+            --target "dist/BogusMips-Linux-${{ matrix.deb_arch }}-${LABEL}.deb"
+          nfpm package \
+            -f packaging/linux/nfpm.yaml \
+            -p rpm \
+            --target "dist/BogusMips-Linux-${{ matrix.rpm_arch }}-${LABEL}.rpm"
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.rpm_arch }}
+          path: |
+            dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs:
+      - prepare
+      - build-macos
+      - build-windows
+      - build-linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle (manual runs)
+        if: needs.prepare.outputs.is_tag != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BogusMips-${{ needs.prepare.outputs.artifact_label }}
+          path: release-assets/*
+
+      - name: Create GitHub Release
+        if: needs.prepare.outputs.is_tag == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

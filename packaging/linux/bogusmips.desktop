@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BogusMips
+GenericName=Android Package Analyzer
+Comment=Analyze how far an Android app (*.apk / *.xapk) can be disassembled
+Exec=bogusmips %f
+Icon=bogusmips
+Terminal=false
+Categories=Development;Security;Utility;
+MimeType=application/vnd.android.package-archive;
+StartupWMClass=BogusMips

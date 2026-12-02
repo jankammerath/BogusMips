@@ -1,0 +1,48 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="BogusMips"
+    Manufacturer="BogusMips Contributors"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="9F4E2B61-7A8C-4D3E-B512-6C8A0F3E4D19"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="BogusMips" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="BogusMips" />
+    </StandardDirectory>
+
+    <Feature Id="MainApplication" Title="BogusMips" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="BogusMipsExe" Guid="*">
+        <File Id="BogusMipsExeFile" Source="$(var.BinaryPath)" Name="BogusMips.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="*">
+        <File Id="ReadmeMd" Source="README.md" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="*">
+        <File Id="LicenseTxt" Source="LICENSE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="ApplicationShortcut" Directory="ApplicationProgramsFolder" Guid="4B71C8D2-3E9A-4F60-8B2D-1E5A9C7D3F08">
+      <Shortcut
+        Id="ApplicationStartMenuShortcut"
+        Name="BogusMips"
+        Description="Analyze how far an Android app (*.apk / *.xapk) can be disassembled"
+        Target="[#BogusMipsExeFile]"
+        WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\BogusMips" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>
