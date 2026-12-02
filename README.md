@@ -1,9 +1,5 @@
 # BogusMips
 
-[![GitHub Sponsor](https://img.shields.io/badge/sponsor-30363D?style=flat&logo=GitHub-Sponsors&logoColor=ea4aaa)](https://github.com/sponsors/jankammerath)
-
-BogusMips is written in Rust and allows performing analyses on how far your Android app can be disassembled. It allows you to open the `*.apk` or `*.xapk` file of your app to see how far your app can be disassembled. 
-
 <a href="https://github.com/jankammerath/BogusMips/releases/latest">
   <img src="https://img.shields.io/badge/macOS-Universal%20DMG-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download BogusMips for macOS (Universal DMG)" height="40"></a>
 
@@ -12,6 +8,10 @@ BogusMips is written in Rust and allows performing analyses on how far your Andr
 
 <a href="https://github.com/jankammerath/BogusMips/releases/latest">
   <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64%20(DEB%20%2F%20RPM)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Download BogusMips for Linux (x86_64 & ARM64 DEB/RPM)" height="40"></a>
+
+[![GitHub Sponsor](https://img.shields.io/badge/sponsor-30363D?style=flat&logo=GitHub-Sponsors&logoColor=ea4aaa)](https://github.com/sponsors/jankammerath)
+
+BogusMips is written in Rust and allows performing analyses on how far your Android app can be disassembled. It allows you to open the `*.apk` or `*.xapk` file of your app to see how far your app can be disassembled. 
 
 | Platform | Architecture | Packages |
 | --- | --- | --- |
