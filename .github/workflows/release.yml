@@ -199,6 +199,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            gettext-base \
             pkg-config \
             libgtk-3-dev \
             libxcb-render0-dev \
@@ -235,14 +236,16 @@ jobs:
         run: |
           mkdir -p dist
           LABEL="${{ needs.prepare.outputs.artifact_label }}"
+          envsubst '${NFPM_ARCH} ${RELEASE_VERSION} ${BINARY_PATH}' < packaging/linux/nfpm.yaml > dist/nfpm.yaml
           nfpm package \
-            -f packaging/linux/nfpm.yaml \
+            -f dist/nfpm.yaml \
             -p deb \
             --target "dist/BogusMips-Linux-${{ matrix.deb_arch }}-${LABEL}.deb"
           nfpm package \
-            -f packaging/linux/nfpm.yaml \
+            -f dist/nfpm.yaml \
             -p rpm \
             --target "dist/BogusMips-Linux-${{ matrix.rpm_arch }}-${LABEL}.rpm"
+          rm -f dist/nfpm.yaml
 
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4
