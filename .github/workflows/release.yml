@@ -197,15 +197,25 @@ jobs:
 
       - name: Install Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gettext-base \
-            pkg-config \
-            libgtk-3-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=5 update && \
+               sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing \
+                 gettext-base \
+                 pkg-config \
+                 libgtk-3-dev \
+                 libxcb-render0-dev \
+                 libxcb-shape0-dev \
+                 libxcb-xfixes0-dev \
+                 libxkbcommon-dev; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "apt-get failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "apt-get failed (attempt ${attempt}/3); retrying in 15s..."
+            sleep 15
+          done
 
       - name: Install nfpm
         run: |
