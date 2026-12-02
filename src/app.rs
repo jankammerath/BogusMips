@@ -72,7 +72,7 @@ fn native_save_dialog(file_name: &str) -> Option<PathBuf> {
 
 fn native_folder_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Export HAR files to folder")
+        .set_title("Choose export folder")
         .pick_folder()
 }
 
@@ -338,8 +338,8 @@ impl BogusMipsApp {
         }
     }
 
-    /// Imports or removes a client certificate, keeping `identities.json` and
-    /// the PEM files in the store directory in sync.
+    /// Imports, removes, or exports a client certificate, keeping
+    /// `identities.json` and the PEM files in the store directory in sync.
     fn apply_certificate_action(&mut self, action: CertificateAction) {
         let result = match action {
             CertificateAction::Import { entry, host, file } => self.import_identity(&entry, &host, &file),
@@ -349,16 +349,32 @@ impl BogusMipsApp {
                 }
                 self.identities.save()
             }
+            CertificateAction::ExportPem(index) => self.export_certificate_pem(index),
         };
         if let Err(e) = result {
-            // Import failures belong to the open dialog; removal failures to the
-            // settings window.
+            // Import failures belong to the open dialog; removal/export failures
+            // to the settings window.
             if let Some(dialog) = &mut self.certificates.import {
                 dialog.error = Some(e);
             } else {
                 self.certificates.error = Some(e);
             }
         }
+    }
+
+    fn export_certificate_pem(&mut self, index: usize) -> Result<(), String> {
+        let Some((file_name, cert_pem)) = self.identities.export_pem(index) else {
+            return Ok(());
+        };
+        let Some(dir) = (self.folder_dialog)() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(&file_name);
+        std::fs::write(&path, cert_pem).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.certificates.error = None;
+        self.notice = Some(format!("Exported {} to {}", file_name, path.display()));
+        Ok(())
     }
 
     fn import_identity(
@@ -2383,11 +2399,54 @@ mod tests {
         assert_eq!(IdentityStore::load_from(&config).0.len(), 1);
 
         // The settings window can be opened and lists the identity.
+        let export_dir = dir.join("exported-certs");
+        let export_dir_clone = export_dir.clone();
+        app.folder_dialog = Box::new(move || Some(export_dir_clone.clone()));
+
         app.perform(&ctx, MenuAction::Settings);
         assert!(app.certificates.open);
         assert_eq!(app.identities.views().len(), 1);
         frame(&ctx, &mut app);
         assert!(app.certificates.open, "the settings window stays open");
+
+        // Right-clicking the certificate card offers "Export as file" and writes the PEM file.
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (host_pos, _) = texts
+            .iter()
+            .find(|(_, t)| t == "ekap-app.vrs.de")
+            .expect("certificate host drawn");
+        let right_click = vec![
+            egui::Event::PointerMoved(*host_pos + egui::vec2(10.0, 2.0)),
+            egui::Event::PointerButton {
+                pos: *host_pos + egui::vec2(10.0, 2.0),
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: *host_pos + egui::vec2(10.0, 2.0),
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(input(right_click), |ctx| app.ui(ctx));
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (export_btn, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Export as file")
+            .expect("Export as file context menu item drawn");
+        let _ = ctx.run(input(click(*export_btn + egui::vec2(10.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let exported_pem = export_dir.join("assets-client.bks-client.pem");
+        assert!(
+            exported_pem.exists(),
+            "exported PEM should exist at {}",
+            exported_pem.display()
+        );
+        let pem_text = std::fs::read_to_string(&exported_pem).unwrap();
+        assert!(pem_text.contains("-----BEGIN CERTIFICATE-----"));
 
         // Removing it drops the entry, the PEM files and the configuration.
         app.apply_certificate_action(CertificateAction::Remove(0));

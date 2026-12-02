@@ -101,6 +101,8 @@ pub enum CertificateAction {
     },
     /// Remove the configured identity at `index`.
     Remove(usize),
+    /// Export the configured identity's certificate as a `.pem` file to a folder.
+    ExportPem(usize),
 }
 
 /// Shared modal frame (dark card, shadow, rounded corners).
@@ -663,13 +665,14 @@ fn certificate_list(
         .max_height(body_h - 28.0)
         .show(ui, |ui| {
             for (index, view) in views.iter().enumerate() {
-                egui::Frame::NONE
+                let card = egui::Frame::NONE
                     .fill(theme::EDITOR)
                     .stroke(Stroke::new(1.0_f32, theme::CARD_BORDER))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let mut trash_rect = egui::Rect::NOTHING;
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
@@ -680,11 +683,9 @@ fn certificate_list(
                                 certificate_rows(ui, &view.info);
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                if icons::button(ui, Icon::Trash, 22.0, "Remove this identity")
-                                    .clicked()
-                                {
-                                    action = Some(CertificateAction::Remove(index));
-                                }
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                                trash_rect = rect;
                             });
                         });
                         ui.add_space(2.0);
@@ -693,7 +694,31 @@ fn certificate_list(
                                 .size(10.5)
                                 .color(theme::TEXT_DIM),
                         );
+                        trash_rect
                     });
+                let trash_rect = card.inner;
+                let card_resp = ui.interact(
+                    card.response.rect,
+                    ui.id().with(("cert_card", index)),
+                    Sense::click(),
+                );
+                card_resp.context_menu(|ui| {
+                    if ui.button("Export as file").clicked() {
+                        action = Some(CertificateAction::ExportPem(index));
+                        ui.close();
+                    }
+                });
+                let mut trash_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(trash_rect)
+                        .layout(egui::Layout::centered_and_justified(
+                            egui::Direction::LeftToRight,
+                        )),
+                );
+                if icons::button(&mut trash_ui, Icon::Trash, 22.0, "Remove this identity").clicked()
+                {
+                    action = Some(CertificateAction::Remove(index));
+                }
                 ui.add_space(6.0);
             }
         });
