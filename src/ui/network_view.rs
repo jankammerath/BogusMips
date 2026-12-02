@@ -1,6 +1,8 @@
 //! Sidebar Network view: emulator controls, capture status and the live list
 //! of captured requests.
 
+use std::collections::BTreeSet;
+
 use eframe::egui::{self, CornerRadius, Key, RichText, ScrollArea, Sense, Stroke, vec2};
 
 use super::icons::{self, Icon};
@@ -29,6 +31,10 @@ pub struct NetworkViewState {
     pub script_error: Option<String>,
     /// Whether changes to Frida settings should be persisted to disk.
     pub persist_config: bool,
+    /// Multi-selected flow IDs in the request list (for bulk HAR export).
+    pub selected_flows: BTreeSet<u64>,
+    /// Anchor flow ID for Shift+click range selection.
+    pub selection_anchor: Option<u64>,
 }
 
 impl NetworkViewState {
@@ -114,6 +120,8 @@ pub enum NetworkAction {
     StartStop,
     Clear,
     SelectFlow(u64),
+    ExportHarSingle(Vec<u64>),
+    ExportHarMultiple(Vec<u64>),
     SaveCa,
     PickFile,
     PickFridaScript,
@@ -235,6 +243,18 @@ pub fn show(
 
     // The request list.
     let flows = controller.capture().snapshot();
+    // Prune any selected flow IDs that were cleared or evicted.
+    if !state.selected_flows.is_empty() {
+        let live: BTreeSet<u64> = flows.iter().map(|f| f.id).collect();
+        state.selected_flows.retain(|id| live.contains(id));
+    }
+    if let Some(sel) = selected {
+        if state.selected_flows.is_empty() && flows.iter().any(|f| f.id == sel) {
+            state.selected_flows.insert(sel);
+            state.selection_anchor = Some(sel);
+        }
+    }
+
     let needle = state.filter.trim().to_lowercase();
     let filtered: Vec<_> = flows
         .iter()
@@ -246,16 +266,151 @@ pub fn show(
         .rev()
         .collect();
 
+    if state.selected_flows.len() > 1 {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(12, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} selected", state.selected_flows.len()))
+                            .size(11.0)
+                            .color(theme::LINK),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new("Clear")
+                                        .size(11.0)
+                                        .color(theme::TEXT_DIM),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.selected_flows.clear();
+                            if let Some(sel) = selected {
+                                state.selected_flows.insert(sel);
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    let filtered_ids: Vec<u64> = filtered.iter().map(|f| f.id).collect();
+    let modifiers = ui.input(|i| i.modifiers);
+
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::vertical()
             .id_salt("net_flows")
             .auto_shrink(false)
             .show_rows(ui, ROW_HEIGHT, filtered.len(), |ui, range| {
-                for flow in &filtered[range] {
-                    if flow_row(ui, flow, selected == Some(flow.id)) {
+                for (offset, flow) in filtered[range.clone()].iter().enumerate() {
+                    let row_idx = range.start + offset;
+                    let is_selected =
+                        state.selected_flows.contains(&flow.id) || selected == Some(flow.id);
+                    let is_primary = selected == Some(flow.id);
+                    let resp = flow_row(ui, flow, is_selected, is_primary);
+
+                    if resp.clicked() {
+                        if modifiers.shift {
+                            let anchor_id = state.selection_anchor.or(selected).unwrap_or(flow.id);
+                            let anchor_idx = filtered_ids
+                                .iter()
+                                .position(|&id| id == anchor_id)
+                                .unwrap_or(row_idx);
+                            let (lo, hi) = if anchor_idx <= row_idx {
+                                (anchor_idx, row_idx)
+                            } else {
+                                (row_idx, anchor_idx)
+                            };
+                            if !(modifiers.command || modifiers.ctrl) {
+                                state.selected_flows.clear();
+                            }
+                            for &id in &filtered_ids[lo..=hi] {
+                                state.selected_flows.insert(id);
+                            }
+                            action = Some(NetworkAction::SelectFlow(flow.id));
+                        } else if modifiers.command || modifiers.ctrl {
+                            if !state.selected_flows.remove(&flow.id) {
+                                state.selected_flows.insert(flow.id);
+                                action = Some(NetworkAction::SelectFlow(flow.id));
+                            } else if let Some(&next) = state.selected_flows.iter().next_back() {
+                                action = Some(NetworkAction::SelectFlow(next));
+                            }
+                            state.selection_anchor = Some(flow.id);
+                        } else {
+                            state.selected_flows.clear();
+                            state.selected_flows.insert(flow.id);
+                            state.selection_anchor = Some(flow.id);
+                            action = Some(NetworkAction::SelectFlow(flow.id));
+                        }
+                    }
+
+                    if resp.secondary_clicked() && !state.selected_flows.contains(&flow.id) {
+                        state.selected_flows.clear();
+                        state.selected_flows.insert(flow.id);
+                        state.selection_anchor = Some(flow.id);
                         action = Some(NetworkAction::SelectFlow(flow.id));
                     }
+
+                    let flow_id = flow.id;
+                    resp.context_menu(|ui| {
+                        let export_ids: Vec<u64> = if state.selected_flows.contains(&flow_id)
+                            && !state.selected_flows.is_empty()
+                        {
+                            state.selected_flows.iter().copied().collect()
+                        } else {
+                            vec![flow_id]
+                        };
+                        let count = export_ids.len();
+                        if count <= 1 {
+                            if ui.button("Export as HAR…").clicked() {
+                                action = Some(NetworkAction::ExportHarSingle(export_ids));
+                                ui.close();
+                            }
+                        } else {
+                            if ui
+                                .button(format!("Export {count} requests as single HAR…"))
+                                .clicked()
+                            {
+                                action = Some(NetworkAction::ExportHarSingle(export_ids.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .button(format!("Export {count} requests as separate HAR files…"))
+                                .clicked()
+                            {
+                                action = Some(NetworkAction::ExportHarMultiple(export_ids));
+                                ui.close();
+                            }
+                        }
+                        if filtered_ids.len() > 1 {
+                            ui.separator();
+                            if ui
+                                .button(format!("Select all ({})", filtered_ids.len()))
+                                .clicked()
+                            {
+                                state.selected_flows.clear();
+                                for &id in &filtered_ids {
+                                    state.selected_flows.insert(id);
+                                }
+                                ui.close();
+                            }
+                        }
+                        if state.selected_flows.len() > 1 {
+                            if ui.button("Clear selection").clicked() {
+                                state.selected_flows.clear();
+                                state.selected_flows.insert(flow_id);
+                                state.selection_anchor = Some(flow_id);
+                                action = Some(NetworkAction::SelectFlow(flow_id));
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             });
     });
@@ -608,12 +763,24 @@ fn filter_box(ui: &mut egui::Ui, state: &mut NetworkViewState) {
         });
 }
 
-fn flow_row(ui: &mut egui::Ui, flow: &crate::net::capture::Flow, selected: bool) -> bool {
+fn flow_row(
+    ui: &mut egui::Ui,
+    flow: &crate::net::capture::Flow,
+    selected: bool,
+    primary: bool,
+) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     let painter = ui.painter_at(rect);
     if selected {
         painter.rect_filled(rect, 0.0, theme::LIST_SELECTED);
+        if primary {
+            painter.rect_filled(
+                egui::Rect::from_min_size(rect.min, vec2(2.5, rect.height())),
+                0.0,
+                theme::ACCENT,
+            );
+        }
     } else if response.hovered() {
         painter.rect_filled(rect, 0.0, theme::LIST_HOVER);
     }
@@ -658,5 +825,5 @@ fn flow_row(ui: &mut egui::Ui, flow: &crate::net::capture::Flow, selected: bool)
         Stroke::new(1.0, egui::Color32::from_rgb(0x2a, 0x2a, 0x2a)),
     );
     let _ = CornerRadius::ZERO;
-    response.on_hover_text(flow.url()).clicked()
+    response.on_hover_text(flow.url())
 }

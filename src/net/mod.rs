@@ -3,6 +3,7 @@ pub mod capture;
 pub mod controller;
 pub mod bypass;
 pub mod emulator;
+pub mod har;
 pub mod http;
 pub mod identity;
 pub mod proxy;

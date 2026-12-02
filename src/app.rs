@@ -49,6 +49,8 @@ enum SideView {
 
 /// Asks where to save an export, given the suggested file name.
 type SaveDialog = Box<dyn Fn(&str) -> Option<PathBuf>>;
+/// Asks for a destination folder when exporting multiple files.
+type FolderDialog = Box<dyn Fn() -> Option<PathBuf>>;
 
 /// Deletes the PEM files BogusMips wrote for an identity; files the user keeps
 /// elsewhere are left alone.
@@ -66,6 +68,12 @@ fn native_save_dialog(file_name: &str) -> Option<PathBuf> {
         .set_title("Export")
         .set_file_name(file_name)
         .save_file()
+}
+
+fn native_folder_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export HAR files to folder")
+        .pick_folder()
 }
 
 struct Loading {
@@ -133,6 +141,7 @@ pub struct BogusMipsApp {
     /// Confirmation shown in the status bar (e.g. after an export).
     notice: Option<String>,
     save_dialog: SaveDialog,
+    folder_dialog: FolderDialog,
     show_info: bool,
     right_tab: RightTab,
     agent: AgentController,
@@ -236,6 +245,7 @@ impl BogusMipsApp {
             error: None,
             notice: None,
             save_dialog: Box::new(native_save_dialog),
+            folder_dialog: Box::new(native_folder_dialog),
             show_info: true,
             right_tab: RightTab::default(),
             agent: AgentController::new(),
@@ -968,6 +978,8 @@ impl BogusMipsApp {
                 if let Some(doc) = &mut self.document {
                     doc.net.capture().clear();
                     doc.selected_flow = None;
+                    doc.net_view.selected_flows.clear();
+                    doc.net_view.selection_anchor = None;
                 }
             }
             Some(NetworkAction::SelectFlow(id)) => {
@@ -976,6 +988,8 @@ impl BogusMipsApp {
                     doc.flow_detail = FlowDetailState::default();
                 }
             }
+            Some(NetworkAction::ExportHarSingle(ids)) => self.export_har_single(ids),
+            Some(NetworkAction::ExportHarMultiple(ids)) => self.export_har_multiple(ids),
             Some(NetworkAction::SaveCa) => self.save_ca(),
             None => {}
         }
@@ -1021,6 +1035,70 @@ impl BogusMipsApp {
                 Err(e) => self.error = Some(("Could not save the certificate", e.to_string())),
             }
         }
+    }
+
+    fn collect_selected_flows(&self, ids: &[u64]) -> Vec<Arc<crate::net::capture::Flow>> {
+        let Some(doc) = &self.document else {
+            return Vec::new();
+        };
+        let capture = doc.net.capture();
+        let mut flows: Vec<_> = ids.iter().filter_map(|&id| capture.get(id)).collect();
+        flows.sort_by_key(|f| f.id);
+        flows
+    }
+
+    fn export_har_single(&mut self, ids: Vec<u64>) {
+        let flows = self.collect_selected_flows(&ids);
+        if flows.is_empty() {
+            return;
+        }
+        let suggested = crate::net::har::suggested_single_filename(&flows);
+        let Some(path) = (self.save_dialog)(&suggested) else {
+            return;
+        };
+        let har = crate::net::har::flows_to_har(&flows);
+        match std::fs::write(&path, &har) {
+            Ok(()) => {
+                self.notice = Some(format!(
+                    "Exported {} request(s) to {}",
+                    flows.len(),
+                    path.display()
+                ));
+            }
+            Err(e) => self.error = Some(("Could not export HAR", e.to_string())),
+        }
+    }
+
+    fn export_har_multiple(&mut self, ids: Vec<u64>) {
+        let flows = self.collect_selected_flows(&ids);
+        if flows.is_empty() {
+            return;
+        }
+        let Some(dir) = (self.folder_dialog)() else {
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.error = Some(("Could not export HAR files", e.to_string()));
+            return;
+        }
+        let mut written = 0usize;
+        for flow in &flows {
+            let name = crate::net::har::suggested_flow_filename(flow);
+            let path = dir.join(name);
+            let har = crate::net::har::flows_to_har(&[flow.clone()]);
+            if let Err(e) = std::fs::write(&path, har) {
+                self.error = Some((
+                    "Could not export HAR files",
+                    format!("{}: {e}", path.display()),
+                ));
+                return;
+            }
+            written += 1;
+        }
+        self.notice = Some(format!(
+            "Exported {written} HAR files to {}",
+            dir.display()
+        ));
     }
 
     fn editor(&mut self, ctx: &egui::Context) {
@@ -2316,6 +2394,138 @@ mod tests {
         assert!(app.identities.is_empty());
         assert!(!cert_path.exists());
         assert_eq!(IdentityStore::load_from(&config).0.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_view_multi_select_exports_single_and_multiple_har_files() {
+        use crate::net::capture::{RequestInfo, Scheme};
+        use crate::net::http::{Request, Response};
+        use std::io::BufReader;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bogusmips-har-export-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let single_out = dir.join("combined.har");
+        let multi_dir = dir.join("separate");
+
+        let zip = crate::formats::zip::write_stored_zip(&[("a.txt", b"x")]);
+        let package = Package::from_bytes(Path::new("t.apk"), zip.into()).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = BogusMipsApp::with_context(&ctx, None);
+        let single_path = single_out.clone();
+        app.save_dialog = Box::new(move |_| Some(single_path.clone()));
+        let folder_path = multi_dir.clone();
+        app.folder_dialog = Box::new(move || Some(folder_path.clone()));
+
+        let doc = Document::new(package);
+        for (path, body) in [("/v1/one", "{\"n\":1}"), ("/v1/two", "{\"n\":2}")] {
+            let raw_req = format!("GET {path} HTTP/1.1\r\nHost: api.example\r\n\r\n");
+            let req = Request::read(&mut BufReader::new(raw_req.as_bytes()))
+                .unwrap()
+                .unwrap();
+            let pending = doc.net.capture().start(&RequestInfo::from_request(
+                Scheme::Https,
+                "api.example:443",
+                &req,
+                raw_req.len(),
+            ));
+            let raw_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = Response::read(&mut BufReader::new(raw_resp.as_bytes()), "GET").unwrap();
+            doc.net
+                .capture()
+                .finish_response(&pending, &resp, raw_resp.len());
+        }
+        app.document = Some(doc);
+        app.show_view(&ctx, SideView::Network);
+
+        // Click the first visible row, then Cmd+click the second visible row to multi-select both.
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (p_two, _) = texts.iter().find(|(_, t)| t == "/v1/two").expect("/v1/two drawn");
+        let (p_one, _) = texts.iter().find(|(_, t)| t == "/v1/one").expect("/v1/one drawn");
+        let _ = ctx.run(input(click(*p_two + egui::vec2(10.0, 2.0))), |ctx| app.ui(ctx));
+        let mut cmd_click = input(click(*p_one + egui::vec2(10.0, 2.0)));
+        cmd_click.modifiers.command = true;
+        for ev in &mut cmd_click.events {
+            if let egui::Event::PointerButton { modifiers, .. } = ev {
+                modifiers.command = true;
+            }
+        }
+        let _ = ctx.run(cmd_click, |ctx| app.ui(ctx));
+        assert_eq!(app.document.as_ref().unwrap().net_view.selected_flows.len(), 2);
+        // Re-locate /v1/two since the "2 selected" bar shifts the list down.
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (p_two, _) = texts
+            .iter()
+            .find(|(_, t)| t == "/v1/two")
+            .expect("/v1/two drawn after selection");
+
+        // Right-click one of the selected rows and choose "Export 2 requests as single HAR…".
+        let right_click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = ctx.run(input(right_click(*p_two + egui::vec2(10.0, 2.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (single_btn, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Export 2 requests as single HAR…")
+            .expect("single HAR menu item drawn");
+        let _ = ctx.run(input(click(*single_btn + egui::vec2(10.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let _ = ctx.run(input(vec![]), |ctx| app.ui(ctx));
+        assert!(single_out.exists(), "combined.har should be written");
+        let combined = std::fs::read_to_string(&single_out).unwrap();
+        let parsed = crate::agent::json::JsonValue::parse(&combined).unwrap();
+        assert_eq!(
+            parsed
+                .get("log")
+                .and_then(|l| l.get("entries"))
+                .and_then(|e| e.as_array())
+                .map(|a| a.len()),
+            Some(2)
+        );
+
+        // Right-click again and choose "Export 2 requests as separate HAR files…".
+        let _ = ctx.run(input(right_click(*p_two + egui::vec2(10.0, 2.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (multi_btn, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Export 2 requests as separate HAR files…")
+            .expect("multiple HAR menu item drawn");
+        let _ = ctx.run(input(click(*multi_btn + egui::vec2(10.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let files: Vec<_> = std::fs::read_dir(&multi_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(files.len(), 2, "two separate .har files should be written");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
