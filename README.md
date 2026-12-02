@@ -5,14 +5,13 @@
 BogusMips is written in Rust and allows performing analyses on how far your Android app can be disassembled. It allows you to open the `*.apk` or `*.xapk` file of your app to see how far your app can be disassembled. 
 
 <a href="https://github.com/jankammerath/BogusMips/releases/latest">
-  <img src="https://img.shields.io/badge/macOS-Universal%20DMG-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download BogusMips for macOS (Universal DMG)" height="40">
-</a>
+  <img src="https://img.shields.io/badge/macOS-Universal%20DMG-000000?style=for-the-badge&logo=apple&logoColor=white" alt="Download BogusMips for macOS (Universal DMG)" height="40"></a>
+
 <a href="https://github.com/jankammerath/BogusMips/releases/latest">
-  <img src="https://img.shields.io/badge/Windows-x64%20%7C%20ARM64%20(MSI%20%2F%20ZIP)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download BogusMips for Windows (x64 & ARM64 MSI/ZIP)" height="40">
-</a>
+  <img src="https://img.shields.io/badge/Windows-x64%20%7C%20ARM64%20(MSI%20%2F%20ZIP)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download BogusMips for Windows (x64 & ARM64 MSI/ZIP)" height="40"></a>
+
 <a href="https://github.com/jankammerath/BogusMips/releases/latest">
-  <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64%20(DEB%20%2F%20RPM)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Download BogusMips for Linux (x86_64 & ARM64 DEB/RPM)" height="40">
-</a>
+  <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64%20(DEB%20%2F%20RPM)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Download BogusMips for Linux (x86_64 & ARM64 DEB/RPM)" height="40"></a>
 
 | Platform | Architecture | Packages |
 | --- | --- | --- |
