@@ -101,8 +101,10 @@ pub enum CertificateAction {
     },
     /// Remove the configured identity at `index`.
     Remove(usize),
-    /// Export the configured identity's certificate as a `.pem` file to a folder.
-    ExportPem(usize),
+    /// Export the configured identity's public certificate chain as a PEM file to a folder.
+    ExportPublicCert(usize),
+    /// Export the configured identity's private key as a PEM file to a folder.
+    ExportPrivateCert(usize),
 }
 
 /// Shared modal frame (dark card, shadow, rounded corners).
@@ -703,8 +705,12 @@ fn certificate_list(
                     Sense::click(),
                 );
                 card_resp.context_menu(|ui| {
-                    if ui.button("Export as file").clicked() {
-                        action = Some(CertificateAction::ExportPem(index));
+                    if ui.button("Export public cert").clicked() {
+                        action = Some(CertificateAction::ExportPublicCert(index));
+                        ui.close();
+                    }
+                    if ui.button("Export private cert").clicked() {
+                        action = Some(CertificateAction::ExportPrivateCert(index));
                         ui.close();
                     }
                 });

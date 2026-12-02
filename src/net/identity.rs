@@ -497,18 +497,32 @@ impl IdentityStore {
             .collect()
     }
 
-    /// Returns `(suggested_filename, cert_pem)` for the identity at `index`.
-    pub fn export_pem(&self, index: usize) -> Option<(String, String)> {
+    /// Returns `(suggested_filename, cert_pem)` for the public certificate chain
+    /// of the identity at `index`.
+    pub fn export_public_pem(&self, index: usize) -> Option<(String, String)> {
         let entry = self.entries.get(index)?;
         let (cert_pem, _) = entry.identity.pem();
-        let stem = entry
+        let stem = self.export_stem(entry);
+        Some((format!("{stem}.pem"), cert_pem))
+    }
+
+    /// Returns `(suggested_filename, key_pem)` for the private key of the
+    /// identity at `index`.
+    pub fn export_private_pem(&self, index: usize) -> Option<(String, String)> {
+        let entry = self.entries.get(index)?;
+        let (_, key_pem) = entry.identity.pem();
+        let stem = self.export_stem(entry);
+        Some((format!("{stem}.key"), key_pem))
+    }
+
+    fn export_stem(&self, entry: &IdentityEntry) -> String {
+        entry
             .cert_path
             .file_stem()
             .and_then(|s| s.to_str())
             .map(file_stem)
             .or_else(|| entry.patterns.first().map(|h| file_stem(h)))
-            .unwrap_or_else(|| "client".to_owned());
-        Some((format!("{stem}.pem"), cert_pem))
+            .unwrap_or_else(|| "client".to_owned())
     }
 
     /// Adds an identity for `patterns` (exact hosts, `*.suffix` or `*`).

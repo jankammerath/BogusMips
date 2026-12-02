@@ -349,7 +349,8 @@ impl BogusMipsApp {
                 }
                 self.identities.save()
             }
-            CertificateAction::ExportPem(index) => self.export_certificate_pem(index),
+            CertificateAction::ExportPublicCert(index) => self.export_certificate_pem(index, false),
+            CertificateAction::ExportPrivateCert(index) => self.export_certificate_pem(index, true),
         };
         if let Err(e) = result {
             // Import failures belong to the open dialog; removal/export failures
@@ -362,8 +363,13 @@ impl BogusMipsApp {
         }
     }
 
-    fn export_certificate_pem(&mut self, index: usize) -> Result<(), String> {
-        let Some((file_name, cert_pem)) = self.identities.export_pem(index) else {
+    fn export_certificate_pem(&mut self, index: usize, private: bool) -> Result<(), String> {
+        let exported = if private {
+            self.identities.export_private_pem(index)
+        } else {
+            self.identities.export_public_pem(index)
+        };
+        let Some((file_name, pem)) = exported else {
             return Ok(());
         };
         let Some(dir) = (self.folder_dialog)() else {
@@ -371,7 +377,12 @@ impl BogusMipsApp {
         };
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = dir.join(&file_name);
-        std::fs::write(&path, cert_pem).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&path, pem).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         self.certificates.error = None;
         self.notice = Some(format!("Exported {} to {}", file_name, path.display()));
         Ok(())
@@ -2409,44 +2420,70 @@ mod tests {
         frame(&ctx, &mut app);
         assert!(app.certificates.open, "the settings window stays open");
 
-        // Right-clicking the certificate card offers "Export as file" and writes the PEM file.
+        // Right-clicking the certificate card offers "Export public cert" and "Export private cert".
         let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
         let (host_pos, _) = texts
             .iter()
             .find(|(_, t)| t == "ekap-app.vrs.de")
             .expect("certificate host drawn");
-        let right_click = vec![
-            egui::Event::PointerMoved(*host_pos + egui::vec2(10.0, 2.0)),
-            egui::Event::PointerButton {
-                pos: *host_pos + egui::vec2(10.0, 2.0),
-                button: egui::PointerButton::Secondary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos: *host_pos + egui::vec2(10.0, 2.0),
-                button: egui::PointerButton::Secondary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
-        let _ = ctx.run(input(right_click), |ctx| app.ui(ctx));
-        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
-        let (export_btn, _) = texts
-            .iter()
-            .find(|(_, t)| t == "Export as file")
-            .expect("Export as file context menu item drawn");
-        let _ = ctx.run(input(click(*export_btn + egui::vec2(10.0, 4.0))), |ctx| {
+        let right_click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = ctx.run(input(right_click(*host_pos + egui::vec2(10.0, 2.0))), |ctx| {
             app.ui(ctx)
         });
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (pub_btn, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Export public cert")
+            .expect("Export public cert context menu item drawn");
+        let _ = ctx.run(input(click(*pub_btn + egui::vec2(10.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let _ = ctx.run(input(vec![]), |ctx| app.ui(ctx));
         let exported_pem = export_dir.join("assets-client.bks-client.pem");
         assert!(
             exported_pem.exists(),
-            "exported PEM should exist at {}",
+            "exported public PEM should exist at {}",
             exported_pem.display()
         );
         let pem_text = std::fs::read_to_string(&exported_pem).unwrap();
         assert!(pem_text.contains("-----BEGIN CERTIFICATE-----"));
+
+        // Right-click again and export the private key.
+        let _ = ctx.run(input(right_click(*host_pos + egui::vec2(10.0, 2.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let texts = texts_of(&ctx.run(input(vec![]), |ctx| app.ui(ctx)));
+        let (priv_btn, _) = texts
+            .iter()
+            .find(|(_, t)| t == "Export private cert")
+            .expect("Export private cert context menu item drawn");
+        let _ = ctx.run(input(click(*priv_btn + egui::vec2(10.0, 4.0))), |ctx| {
+            app.ui(ctx)
+        });
+        let exported_key = export_dir.join("assets-client.bks-client.key");
+        assert!(
+            exported_key.exists(),
+            "exported private key should exist at {}",
+            exported_key.display()
+        );
+        let key_text = std::fs::read_to_string(&exported_key).unwrap();
+        assert!(key_text.contains("PRIVATE KEY-----"));
 
         // Removing it drops the entry, the PEM files and the configuration.
         app.apply_certificate_action(CertificateAction::Remove(0));
