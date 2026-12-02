@@ -198,8 +198,9 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=5 update && \
-               sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing \
+            sudo rm -rf /var/lib/apt/lists/*
+            if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::No-Cache=true update && \
+               sudo apt-get -o Acquire::Retries=5 -o Acquire::http::No-Cache=true install -y --no-install-recommends \
                  gettext-base \
                  pkg-config \
                  libgtk-3-dev \
